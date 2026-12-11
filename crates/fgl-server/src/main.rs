@@ -1,7 +1,8 @@
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, get_service, post},
@@ -14,6 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::broadcast;
+use tower::ServiceExt;
 use tower_http::{
     cors::CorsLayer,
     services::{ServeDir, ServeFile},
@@ -126,10 +128,18 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/episodes/{id}/queue", post(add_queue))
         .route("/api/invitations/{code}/redeem", post(redeem))
         .merge(protected)
+        .nest_service(
+            "/assets",
+            get_service(ServeDir::new(frontend_dir().join("assets"))),
+        )
+        .nest_service(
+            "/wasm",
+            get_service(ServeDir::new(frontend_dir().join("wasm"))),
+        )
         .with_state(state)
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
-        .fallback_service(get_service(frontend_service()))
+        .fallback(frontend_fallback)
 }
 
 fn frontend_dir() -> PathBuf {
@@ -144,9 +154,26 @@ fn frontend_dir() -> PathBuf {
     }
 }
 
-fn frontend_service() -> ServeDir<ServeFile> {
-    let root = frontend_dir();
-    ServeDir::new(&root).fallback(ServeFile::new(root.join("index.html")))
+async fn frontend_fallback(uri: Uri) -> Response {
+    if uri.path().starts_with("/api/") || uri.path().starts_with("/health/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"route not found"})),
+        )
+            .into_response();
+    }
+    let index = frontend_dir().join("index.html");
+    match ServeFile::new(index)
+        .oneshot(axum::http::Request::new(Body::empty()))
+        .await
+    {
+        Ok(response) => response.into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":format!("frontend unavailable: {error}")})),
+        )
+            .into_response(),
+    }
 }
 
 async fn ensure_frontend_assets() -> anyhow::Result<()> {
@@ -165,6 +192,7 @@ async fn ensure_frontend_assets() -> anyhow::Result<()> {
             .is_none_or(|built| modified > built)
     });
     if index.exists() && !source_newer {
+        validate_frontend_bundle(&frontend_dir())?;
         return Ok(());
     }
     info!("frontend bundle missing; building Dioxus Web assets");
@@ -179,6 +207,51 @@ async fn ensure_frontend_assets() -> anyhow::Result<()> {
         anyhow::bail!(
             "Dioxus frontend build failed; run `dx build --web -p fgl-ui` and inspect the output"
         )
+    }
+    validate_frontend_bundle(&frontend_dir())?;
+    Ok(())
+}
+
+fn validate_frontend_bundle(root: &std::path::Path) -> anyhow::Result<()> {
+    let index = root.join("index.html");
+    let index_text = std::fs::read_to_string(&index).map_err(|error| {
+        anyhow::anyhow!("unable to read frontend index {}: {error}", index.display())
+    })?;
+    if (!index_text.contains("wasm/") && !index_text.contains("assets/"))
+        || !index_text.contains("<div id=\"main\">")
+    {
+        anyhow::bail!(
+            "frontend index is not a Dioxus Web bundle: {}",
+            index.display()
+        );
+    }
+    let assets = root.join("assets");
+    if !assets.is_dir() {
+        anyhow::bail!("frontend assets directory is missing: {}", assets.display());
+    }
+    let hashed = std::fs::read_dir(&assets)?
+        .filter_map(Result::ok)
+        .any(|entry| entry.path().is_file() && entry.file_name().to_string_lossy().contains("-dx"));
+    if !hashed {
+        anyhow::bail!(
+            "frontend assets are not content-hashed under {}",
+            assets.display()
+        );
+    }
+    let bound_wasm = root.join("wasm").join("fgl-ui_bg.wasm").is_file();
+    let hashed_wasm = std::fs::read_dir(&assets)?
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "wasm")
+        });
+    if !bound_wasm && !hashed_wasm {
+        anyhow::bail!(
+            "frontend bundle is missing a generated WASM binary under {}",
+            root.display()
+        );
     }
     Ok(())
 }

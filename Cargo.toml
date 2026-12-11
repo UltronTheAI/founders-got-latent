@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/fgl-core", "crates/fgl-server", "crates/fgl-ui"]
+members = ["crates/fgl-core", "crates/fgl-server", "crates/fgl-ui", "crates/fgl-xtask"]
 
 [workspace.package]
 edition = "2024"

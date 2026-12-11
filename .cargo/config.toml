@@ -1,2 +1,5 @@
 [alias]
 start = "run --release -p fgl-server"
+dev = "run -p fgl-server"
+check-all = "check --workspace --all-targets --locked"
+xtask = "run --locked -p fgl-xtask --"
