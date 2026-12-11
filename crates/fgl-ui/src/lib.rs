@@ -47,3 +47,22 @@ pub struct Invitation {
     #[serde(default)]
     pub profile_object_key: Option<String>,
 }
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct QueueEntry {
+    pub id: String,
+    pub episode_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub startup: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub description: String,
+    pub state: String,
+    pub position: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}

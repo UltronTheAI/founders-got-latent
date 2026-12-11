@@ -9,9 +9,10 @@ use axum::{
 };
 use chrono::Utc;
 use fgl_core::{
-    AppState, Config, Event, Storage, create_episode_with_slots, create_invitation,
-    decrypt_invitation_secret, delete_episode, hash_secret, join_queue, load_invitation_key, now,
-    open_database, queue, secure_code, transition_episode, update_episode,
+    AppState, Config, Storage, create_episode_with_slots, create_invitation,
+    decrypt_invitation_secret, delete_episode, hash_secret, load_invitation_key, now,
+    open_database, queue, randomize_queue, reorder_queue, secure_code, transition_episode,
+    transition_queue_entry, update_episode,
 };
 use image::{ImageFormat, imageops::FilterType};
 use serde::Deserialize;
@@ -24,7 +25,7 @@ use std::{
     io::Cursor,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
@@ -42,6 +43,7 @@ struct ServerState {
     _storage: Arc<Storage>,
     invitation_key: Arc<[u8; 32]>,
     redemption_rate: Arc<dashmap::DashMap<String, Instant>>,
+    socket_io: Arc<OnceLock<SocketIo>>,
 }
 #[derive(Deserialize)]
 struct Login {
@@ -63,12 +65,6 @@ struct EpisodeUpdateInput {
 #[derive(Deserialize)]
 struct EpisodeStateInput {
     state: String,
-}
-#[derive(Deserialize)]
-struct JoinInput {
-    name: String,
-    startup: String,
-    project: Option<String>,
 }
 #[derive(Deserialize)]
 struct InviteInput {
@@ -119,6 +115,18 @@ struct SignalEnvelope {
     target: String,
     data: serde_json::Value,
 }
+#[derive(Clone, Debug, Deserialize)]
+struct QueueTransitionInput {
+    state: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+struct QueueOrderInput {
+    ids: Vec<String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+struct AnnouncementInput {
+    message: String,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -151,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
         invitation_key,
         redemption_rate: Arc::new(dashmap::DashMap::new()),
         app,
+        socket_io: Arc::new(OnceLock::new()),
     };
     let router = build_router(state);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
@@ -164,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
 
 fn build_router(state: ServerState) -> Router {
     let (socket_layer, io) = SocketIo::builder().with_state(state.clone()).build_layer();
+    let _ = state.socket_io.set(io.clone());
     io.ns("/", signaling_connect);
     let protected = Router::new()
         .route("/api/episodes", get(get_episodes).post(new_episode))
@@ -196,6 +206,19 @@ fn build_router(state: ServerState) -> Router {
                 .delete(delete_invitation_picture),
         )
         .route("/api/episodes/{id}/queue", get(get_queue))
+        .route(
+            "/api/episodes/{id}/queue/{entry_id}/transition",
+            post(transition_queue),
+        )
+        .route(
+            "/api/episodes/{id}/queue/reorder",
+            post(reorder_queue_handler),
+        )
+        .route(
+            "/api/episodes/{id}/queue/randomize",
+            post(randomize_queue_handler),
+        )
+        .route("/api/episodes/{id}/queue/announce", post(announce_queue))
         .route("/api/session", get(session))
         .route("/api/profile", get(profile).put(update_profile))
         .route(
@@ -213,11 +236,12 @@ fn build_router(state: ServerState) -> Router {
         .route("/health/ready", get(ready))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
-        .route("/api/episodes/{id}/queue", post(add_queue))
         .route("/api/invitations/{code}/preview", get(invitation_preview))
         .route("/api/invitations/{code}/redeem", post(redeem))
         .route("/api/participant/session", get(participant_session))
         .route("/api/participant/ice", get(participant_ice_servers))
+        .route("/api/participant/{id}/ready", post(participant_ready))
+        .route("/api/participant/{id}/leave", post(participant_leave))
         .merge(protected)
         .nest_service(
             "/assets",
@@ -370,8 +394,13 @@ async fn signaling_join(
             .participant_id
             .as_deref()
             .ok_or_else(|| "participant identity missing".to_owned())?;
-        let state_value: Option<String> = sqlx::query_scalar("SELECT state FROM queue_entries WHERE participant_id=? AND episode_id=? ORDER BY updated_at DESC LIMIT 1")
-            .bind(participant_id).bind(&episode_id).fetch_optional(&state.app.db).await.map_err(|_| "unable to validate founder admission".to_owned())?;
+        let state_value: Option<String> =
+            sqlx::query_scalar("SELECT state FROM queue_entries WHERE id=? AND episode_id=?")
+                .bind(participant_id)
+                .bind(&episode_id)
+                .fetch_optional(&state.app.db)
+                .await
+                .map_err(|_| "unable to validate founder admission".to_owned())?;
         match state_value.as_deref() {
             Some("ON_STAGE") | Some("PRESENTING") | Some("COMPLETED") => {
                 format!("episode:{episode_id}:stage")
@@ -1532,36 +1561,239 @@ async fn get_queue(Path(id): Path<String>, State(s): State<ServerState>) -> impl
         ),
     }
 }
-async fn add_queue(
-    Path(id): Path<String>,
-    State(s): State<ServerState>,
-    Json(i): Json<JoinInput>,
-) -> impl IntoResponse {
-    match join_queue(
-        &s.app.db,
-        id.parse().unwrap_or_default(),
-        &i.name,
-        &i.startup,
-        i.project.as_deref().unwrap_or(""),
-        s.app.config.max_waiting_founders,
-    )
-    .await
-    {
-        Ok(q) => {
-            let _ = s.app.events.send(Event {
-                version: 1,
-                kind: "queue.updated".into(),
-                episode_id: Some(q.episode_id),
-                payload: json!(q),
-            });
-            (StatusCode::CREATED, axum::Json(json!(q)))
-        }
-        Err(e) => (
-            StatusCode::CONFLICT,
-            axum::Json(json!({"error":e.to_string()})),
-        ),
+
+async fn emit_queue_snapshot(
+    s: &ServerState,
+    episode_id: uuid::Uuid,
+    kind: &str,
+    payload: serde_json::Value,
+) {
+    if let Some(io) = s.socket_io.get() {
+        let waiting = format!("episode:{episode_id}:waiting");
+        let stage = format!("episode:{episode_id}:stage");
+        let message = json!({"kind":kind,"episode_id":episode_id,"payload":payload});
+        let _ = io.to(waiting).emit("queue.updated", &message).await;
+        let _ = io.to(stage).emit("queue.updated", &message).await;
     }
 }
+
+async fn transition_queue(
+    Path((id, entry_id)): Path<(String, String)>,
+    State(s): State<ServerState>,
+    Json(input): Json<QueueTransitionInput>,
+) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid episode id"})),
+        )
+            .into_response();
+    };
+    let Ok(entry_id) = entry_id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid queue entry id"})),
+        )
+            .into_response();
+    };
+    match transition_queue_entry(&s.app.db, episode_id, entry_id, &input.state).await {
+        Ok(entry) => {
+            let items = queue(&s.app.db, episode_id).await.unwrap_or_default();
+            emit_queue_snapshot(
+                &s,
+                episode_id,
+                "queue.updated",
+                json!({"items":items,"changed":entry}),
+            )
+            .await;
+            (StatusCode::OK, Json(json!(entry))).into_response()
+        }
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn reorder_queue_handler(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    Json(input): Json<QueueOrderInput>,
+) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid episode id"})),
+        )
+            .into_response();
+    };
+    let ids = input
+        .ids
+        .iter()
+        .filter_map(|id| id.parse().ok())
+        .collect::<Vec<uuid::Uuid>>();
+    match reorder_queue(&s.app.db, episode_id, &ids).await {
+        Ok(items) => {
+            emit_queue_snapshot(&s, episode_id, "queue.reordered", json!({"items":items})).await;
+            (StatusCode::OK, Json(json!({"items":items}))).into_response()
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn randomize_queue_handler(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid episode id"})),
+        )
+            .into_response();
+    };
+    match randomize_queue(&s.app.db, episode_id).await {
+        Ok(items) => {
+            emit_queue_snapshot(&s, episode_id, "queue.randomized", json!({"items":items})).await;
+            (StatusCode::OK, Json(json!({"items":items}))).into_response()
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn announce_queue(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    Json(input): Json<AnnouncementInput>,
+) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid episode id"})),
+        )
+            .into_response();
+    };
+    let message = input.message.trim();
+    if message.is_empty() || message.len() > 1000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"announcement must be 1-1000 characters"})),
+        )
+            .into_response();
+    }
+    if let Some(io) = s.socket_io.get() {
+        let room = format!("episode:{episode_id}:waiting");
+        let _ = io
+            .to(room)
+            .emit("host.announcement", &json!({"message":message}))
+            .await;
+    }
+    (StatusCode::OK, Json(json!({"sent":true}))).into_response()
+}
+
+async fn participant_identity(
+    s: &ServerState,
+    headers: &HeaderMap,
+) -> Result<(String, String, String), Response> {
+    let Some(token) = cookie_value(headers, "fgl_participant") else {
+        return Err(auth_error(
+            StatusCode::UNAUTHORIZED,
+            "participant session required",
+        ));
+    };
+    let row = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT role,episode_id,participant_id,expires_at FROM sessions WHERE token_hash=?",
+    )
+    .bind(hash_secret(&token))
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten();
+    match row {
+        Some((role, episode_id, participant_id, expires_at))
+            if fgl_core::parse_time(&expires_at).is_some_and(|expiry| expiry > Utc::now())
+                && role == "founder" =>
+        {
+            Ok((episode_id, participant_id, role))
+        }
+        _ => Err(auth_error(
+            StatusCode::UNAUTHORIZED,
+            "founder session expired or unauthorized",
+        )),
+    }
+}
+
+async fn participant_ready(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let (episode_id, participant_id, _) = match participant_identity(&s, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => return error,
+    };
+    if episode_id != id {
+        return auth_error(StatusCode::FORBIDDEN, "episode authorization failed");
+    }
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid episode id");
+    };
+    let Ok(entry_id) = participant_id.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid participant id");
+    };
+    match transition_queue_entry(&s.app.db, episode_id, entry_id, "READY").await {
+        Ok(entry) => {
+            emit_queue_snapshot(&s, episode_id, "founder.ready", json!({"changed":entry})).await;
+            (StatusCode::OK, Json(json!(entry))).into_response()
+        }
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn participant_leave(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match participant_identity(&s, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => return error,
+    };
+    if identity.0 != id {
+        return auth_error(StatusCode::FORBIDDEN, "episode authorization failed");
+    }
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid episode id");
+    };
+    let Ok(entry_id) = identity.1.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid participant id");
+    };
+    match transition_queue_entry(&s.app.db, episode_id, entry_id, "DECLINED").await {
+        Ok(entry) => {
+            emit_queue_snapshot(&s, episode_id, "founder.left", json!({"changed":entry})).await;
+            (StatusCode::OK, Json(json!(entry))).into_response()
+        }
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn invitation_preview(
     Path(code): Path<String>,
     State(s): State<ServerState>,
@@ -1846,6 +2078,7 @@ mod tests {
                 _storage: Arc::new(Storage::new(std::env::temp_dir())),
                 invitation_key: Arc::new([9_u8; 32]),
                 redemption_rate: Arc::new(dashmap::DashMap::new()),
+                socket_io: Arc::new(std::sync::OnceLock::new()),
                 app,
             }),
             pool,

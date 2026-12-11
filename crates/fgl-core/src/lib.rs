@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
 use moka::future::Cache;
-use rand::{Rng, distr::Alphanumeric};
+use rand::{Rng, distr::Alphanumeric, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
@@ -196,6 +196,7 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
     ] {
         sqlx::query(sql).execute(db).await?;
     }
+    let _ = sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_one_active ON queue_entries(episode_id) WHERE state IN ('ON_STAGE','PRESENTING')").execute(db).await;
     // Additive migrations for databases created by the earlier workspace.
     for sql in [
         "ALTER TABLE episodes ADD COLUMN scheduled_at TEXT",
@@ -374,6 +375,8 @@ pub struct QueueEntry {
     pub description: String,
     pub state: String,
     pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
 }
 pub async fn create_episode(
     db: &SqlitePool,
@@ -661,10 +664,157 @@ pub async fn join_queue(
         description: String::new(),
         state: "WAITING".into(),
         position: pos.0,
+        created_at: t.clone(),
+        updated_at: t,
     })
 }
 pub async fn queue(db: &SqlitePool, episode_id: Uuid) -> Result<Vec<QueueEntry>> {
-    Ok(sqlx::query_as::<_,(String,String,String,String,String,String,i64)>("SELECT id,episode_id,name,startup,project,state,position FROM queue_entries WHERE episode_id=? ORDER BY position").bind(episode_id.to_string()).fetch_all(db).await?.into_iter().map(|r|QueueEntry{id:Uuid::parse_str(&r.0).unwrap(),episode_id:Uuid::parse_str(&r.1).unwrap(),name:r.2,startup:r.3,project:r.4,description:String::new(),state:r.5,position:r.6}).collect())
+    Ok(sqlx::query_as::<_,(String,String,String,String,String,String,i64,String,String)>("SELECT id,episode_id,name,startup,project,state,position,created_at,updated_at FROM queue_entries WHERE episode_id=? ORDER BY position").bind(episode_id.to_string()).fetch_all(db).await?.into_iter().map(|r|QueueEntry{id:Uuid::parse_str(&r.0).unwrap(),episode_id:Uuid::parse_str(&r.1).unwrap(),name:r.2,startup:r.3,project:r.4,description:String::new(),state:r.5,position:r.6,created_at:r.7,updated_at:r.8}).collect())
+}
+
+const QUEUE_STATES: [&str; 10] = [
+    "WAITING",
+    "INVITED",
+    "READY",
+    "ON_STAGE",
+    "PRESENTING",
+    "COMPLETED",
+    "SKIPPED",
+    "DISCONNECTED",
+    "DECLINED",
+    "RECALL_REQUESTED",
+];
+
+fn valid_queue_transition(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        (
+            "WAITING",
+            "INVITED" | "SKIPPED" | "DISCONNECTED" | "DECLINED"
+        ) | ("INVITED", "READY" | "WAITING" | "DECLINED" | "DISCONNECTED")
+            | (
+                "READY",
+                "ON_STAGE" | "WAITING" | "DECLINED" | "DISCONNECTED"
+            )
+            | ("ON_STAGE", "PRESENTING" | "WAITING" | "DISCONNECTED")
+            | ("PRESENTING", "COMPLETED" | "WAITING" | "DISCONNECTED")
+            | ("COMPLETED", "RECALL_REQUESTED")
+            | (
+                "RECALL_REQUESTED",
+                "INVITED" | "WAITING" | "DECLINED" | "DISCONNECTED"
+            )
+            | ("DISCONNECTED", "WAITING" | "INVITED")
+            | ("SKIPPED", "WAITING")
+            | ("DECLINED", "WAITING")
+    )
+}
+
+pub async fn transition_queue_entry(
+    db: &SqlitePool,
+    episode_id: Uuid,
+    entry_id: Uuid,
+    target: &str,
+) -> Result<QueueEntry> {
+    if !QUEUE_STATES.contains(&target) {
+        anyhow::bail!("invalid queue state")
+    }
+    let mut tx = db.begin().await?;
+    let current: String =
+        sqlx::query_scalar("SELECT state FROM queue_entries WHERE id=? AND episode_id=?")
+            .bind(entry_id.to_string())
+            .bind(episode_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("queue entry not found"))?;
+    if !valid_queue_transition(&current, target) {
+        anyhow::bail!("invalid queue transition {current} -> {target}")
+    }
+    if target == "ON_STAGE" {
+        let active: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM queue_entries WHERE episode_id=? AND state IN ('ON_STAGE','PRESENTING')")
+            .bind(episode_id.to_string()).fetch_one(&mut *tx).await?;
+        if active.0 != 0 {
+            anyhow::bail!("another founder is already active")
+        }
+    }
+    let timestamp = now();
+    let changed = sqlx::query(
+        "UPDATE queue_entries SET state=?,updated_at=? WHERE id=? AND episode_id=? AND state=?",
+    )
+    .bind(target)
+    .bind(&timestamp)
+    .bind(entry_id.to_string())
+    .bind(episode_id.to_string())
+    .bind(&current)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() != 1 {
+        anyhow::bail!("queue entry changed concurrently")
+    }
+    let row = sqlx::query_as::<_,(String,String,String,String,String,String,i64,String,String)>("SELECT id,episode_id,name,startup,project,state,position,created_at,updated_at FROM queue_entries WHERE id=?")
+        .bind(entry_id.to_string()).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(QueueEntry {
+        id: Uuid::parse_str(&row.0)?,
+        episode_id: Uuid::parse_str(&row.1)?,
+        name: row.2,
+        startup: row.3,
+        project: row.4,
+        description: String::new(),
+        state: row.5,
+        position: row.6,
+        created_at: row.7,
+        updated_at: row.8,
+    })
+}
+
+pub async fn reorder_queue(
+    db: &SqlitePool,
+    episode_id: Uuid,
+    ordered_ids: &[Uuid],
+) -> Result<Vec<QueueEntry>> {
+    let mut tx = db.begin().await?;
+    let existing: Vec<String> = sqlx::query_scalar("SELECT id FROM queue_entries WHERE episode_id=? AND state IN ('WAITING','INVITED','READY','RECALL_REQUESTED') ORDER BY position")
+        .bind(episode_id.to_string()).fetch_all(&mut *tx).await?;
+    let mut ordered: Vec<String> = ordered_ids
+        .iter()
+        .map(ToString::to_string)
+        .filter(|id| existing.contains(id))
+        .collect();
+    for id in &existing {
+        if !ordered.contains(id) {
+            ordered.push(id.clone());
+        }
+    }
+    let timestamp = now();
+    sqlx::query("UPDATE queue_entries SET position=position+1000000 WHERE episode_id=? AND state IN ('WAITING','INVITED','READY','RECALL_REQUESTED')")
+        .bind(episode_id.to_string()).execute(&mut *tx).await?;
+    for (position, id) in ordered.iter().enumerate() {
+        sqlx::query("UPDATE queue_entries SET position=?,updated_at=? WHERE episode_id=? AND id=?")
+            .bind(position as i64)
+            .bind(&timestamp)
+            .bind(episode_id.to_string())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    queue(db, episode_id).await
+}
+
+pub async fn randomize_queue(db: &SqlitePool, episode_id: Uuid) -> Result<Vec<QueueEntry>> {
+    let mut ids: Vec<Uuid> = queue(db, episode_id)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                entry.state.as_str(),
+                "WAITING" | "INVITED" | "READY" | "RECALL_REQUESTED"
+            )
+        })
+        .map(|entry| entry.id)
+        .collect();
+    ids.shuffle(&mut rand::rng());
+    reorder_queue(db, episode_id, &ids).await
 }
 
 pub struct Storage {
@@ -765,6 +915,76 @@ mod tests {
         );
         assert_eq!(queue(&db, episode.id).await.unwrap().len(), 7);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn queue_state_machine_rejects_invalid_transitions() {
+        let db = test_db().await;
+        let episode = create_episode(&db, 10, "Queue", "").await.unwrap();
+        let entry = join_queue(&db, episode.id, "Founder", "Startup", "Project", 7)
+            .await
+            .unwrap();
+        assert!(
+            transition_queue_entry(&db, episode.id, entry.id, "PRESENTING")
+                .await
+                .is_err()
+        );
+        transition_queue_entry(&db, episode.id, entry.id, "INVITED")
+            .await
+            .unwrap();
+        transition_queue_entry(&db, episode.id, entry.id, "READY")
+            .await
+            .unwrap();
+        transition_queue_entry(&db, episode.id, entry.id, "ON_STAGE")
+            .await
+            .unwrap();
+        assert!(
+            transition_queue_entry(&db, episode.id, entry.id, "WAITING")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_admission_keeps_one_active_founder() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect("sqlite::memory:?cache=shared")
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys=ON")
+            .execute(&db)
+            .await
+            .unwrap();
+        migrate(&db).await.unwrap();
+        let episode = create_episode(&db, 11, "Concurrent", "").await.unwrap();
+        let first = join_queue(&db, episode.id, "One", "A", "P", 7)
+            .await
+            .unwrap();
+        let second = join_queue(&db, episode.id, "Two", "B", "P", 7)
+            .await
+            .unwrap();
+        for id in [first.id, second.id] {
+            transition_queue_entry(&db, episode.id, id, "INVITED")
+                .await
+                .unwrap();
+            transition_queue_entry(&db, episode.id, id, "READY")
+                .await
+                .unwrap();
+        }
+        let (left, right) = tokio::join!(
+            transition_queue_entry(&db, episode.id, first.id, "ON_STAGE"),
+            transition_queue_entry(&db, episode.id, second.id, "ON_STAGE")
+        );
+        assert_eq!(left.is_ok() as u8 + right.is_ok() as u8, 1);
+        let active: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM queue_entries WHERE episode_id=? AND state IN ('ON_STAGE','PRESENTING')",
+        )
+        .bind(episode.id.to_string())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(active.0, 1);
     }
 
     #[tokio::test]

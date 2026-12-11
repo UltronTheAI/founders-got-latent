@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use dioxus_router::{Link, Outlet, Routable, Router, use_navigator};
-use fgl_ui::{Episode, Invitation};
+use fgl_ui::{Episode, Invitation, QueueEntry};
 use gloo_net::http::Request;
 use media::{DeviceOption, MediaController};
 use realtime::{RealtimeClient, configure_ice};
@@ -576,7 +576,120 @@ fn EpisodeEditor(item: Episode) -> Element {
 
 #[component]
 fn Studio(id: String) -> Element {
-    rsx! { Page { title: "Studio", subtitle: "Episode {id}", DeviceCheck { role: "host", episode_id: id.clone() }, RealtimePanel { episode_id: id.clone() }, div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
+    rsx! { Page { title: "Studio", subtitle: "Episode {id}", RealtimePanel { episode_id: id.clone() }, QueuePanel { episode_id: id.clone() }, div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
+}
+
+#[component]
+fn QueuePanel(episode_id: String) -> Element {
+    let mut refresh = use_signal(|| 0_u64);
+    let queue = use_resource({
+        let episode_id = episode_id.clone();
+        move || {
+            let episode_id = episode_id.clone();
+            let _ = refresh();
+            async move { fetch_queue(&episode_id).await }
+        }
+    });
+    let mut announcement = use_signal(String::new);
+    let next = {
+        let episode_id = episode_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                if let Ok(items) = fetch_queue(&episode_id).await
+                    && let Some(entry) = items.into_iter().find(|entry| entry.state == "READY")
+                {
+                    let _ = transition_queue_request(&episode_id, &entry.id, "ON_STAGE").await;
+                    refresh.set(refresh() + 1);
+                }
+            });
+        }
+    };
+    let randomize = {
+        let episode_id = episode_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                let _ = Request::post(&format!("/api/episodes/{episode_id}/queue/randomize"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+                refresh.set(refresh() + 1);
+            });
+        }
+    };
+    let announce = {
+        let episode_id = episode_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            let message = announcement.read().clone();
+            spawn(async move {
+                let _ = Request::post(&format!("/api/episodes/{episode_id}/queue/announce"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .header("content-type", "application/json")
+                    .body(serde_json::json!({"message":message}).to_string())
+                    .unwrap()
+                    .send()
+                    .await;
+            });
+        }
+    };
+    rsx! { section { class: "panel queue-panel", h2 { "Founder queue" }, div { class: "actions", button { onclick: next, "Admit next ready founder" }, button { onclick: randomize, "Randomize waiting queue" } } div { class: "actions", input { placeholder: "Announcement to waiting founders", value: "{announcement}", oninput: move |event| announcement.set(event.value()) }, button { onclick: announce, "Send announcement" } } if queue.read().is_none() { p { class: "muted", "Loading queue…" } } if let Some(Err(error)) = queue.read().as_ref() { p { class: "error", "{error}" } } if let Some(Ok(items)) = queue.read().as_ref() { if items.is_empty() { p { class: "muted", "No founders are waiting." } } for (index, entry) in items.iter().enumerate() { QueueRow { entry: entry.clone(), index: index as i64, items: items.clone(), episode_id: episode_id.clone(), on_change: refresh } } } } }
+}
+
+#[component]
+fn QueueRow(
+    entry: QueueEntry,
+    index: i64,
+    items: Vec<QueueEntry>,
+    episode_id: String,
+    on_change: Signal<u64>,
+) -> Element {
+    let state = entry.state.clone();
+    let move_up = {
+        let episode_id = episode_id.clone();
+        let items = items.clone();
+        move |_| {
+            let mut ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+            if index > 0 {
+                ids.swap(index as usize, index as usize - 1);
+            }
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                let _ = reorder_queue_request(&episode_id, ids).await;
+                on_change.set(on_change() + 1);
+            });
+        }
+    };
+    let move_down = {
+        let episode_id = episode_id.clone();
+        let items = items.clone();
+        move |_| {
+            let mut ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+            if (index as usize) + 1 < ids.len() {
+                ids.swap(index as usize, index as usize + 1);
+            }
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                let _ = reorder_queue_request(&episode_id, ids).await;
+                on_change.set(on_change() + 1);
+            });
+        }
+    };
+    let transition = |target: &'static str| {
+        let episode_id = episode_id.clone();
+        let entry_id = entry.id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            let entry_id = entry_id.clone();
+            let mut on_change = on_change;
+            spawn(async move {
+                let _ = transition_queue_request(&episode_id, &entry_id, target).await;
+                on_change.set(on_change() + 1);
+            });
+        }
+    };
+    rsx! { article { class: "queue-row", div { h3 { "{entry.name}" } p { class: "muted", "{entry.startup} · {entry.project} · position {entry.position + 1} · {entry.state}" } }, div { class: "actions", if state == "WAITING" { button { onclick: transition("INVITED"), "Admit" } } if state == "READY" { button { onclick: transition("ON_STAGE"), "Put on stage" } } if state == "ON_STAGE" || state == "PRESENTING" { button { onclick: transition("COMPLETED"), "Mark completed" } button { onclick: transition("WAITING"), "Return to waiting" } } if state == "COMPLETED" { button { onclick: transition("RECALL_REQUESTED"), "Recall" } } if state != "COMPLETED" && state != "PRESENTING" { button { onclick: transition("DECLINED"), "Remove" } } button { onclick: move_up, "↑" } button { onclick: move_down, "↓" } } } }
 }
 #[component]
 fn Recordings() -> Element {
@@ -938,7 +1051,65 @@ fn DeviceCheck(role: String, episode_id: String) -> Element {
 #[component]
 fn Waiting(id: String) -> Element {
     let session = use_resource(|| async { fetch_participant_session().await });
-    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){section{class:"panel",h2{"You are in the founder queue"},p{"Participant: {value[\"participant_id\"]}"},p{class:"muted","The host will admit you when ready."}} RealtimePanel { episode_id: id.clone() }} } }
+    let queue = use_resource({
+        let id = id.clone();
+        move || {
+            let id = id.clone();
+            async move { fetch_queue(&id).await }
+        }
+    });
+    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){ if let Some(Ok(items)) = queue.read().as_ref() { FounderWaitingPanel { episode_id: id.clone(), participant_id: value["participant_id"].as_str().unwrap_or_default().to_owned(), items: items.clone() } } RealtimePanel { episode_id: id.clone() }} } }
+}
+
+#[component]
+fn FounderWaitingPanel(
+    episode_id: String,
+    participant_id: String,
+    items: Vec<QueueEntry>,
+) -> Element {
+    let entry = items
+        .iter()
+        .find(|entry| entry.id == participant_id)
+        .cloned();
+    let mut status = use_signal(|| None::<String>);
+    let ready = {
+        let episode_id = episode_id.clone();
+        let participant_id = participant_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            let participant_id = participant_id.clone();
+            spawn(async move {
+                let response = Request::post(&format!("/api/participant/{episode_id}/ready"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+                if response.is_ok_and(|response| response.ok()) {
+                    status.set(Some("Ready status sent to the host".into()));
+                } else {
+                    status.set(Some("Unable to send ready status".into()));
+                }
+                let _ = participant_id;
+            });
+        }
+    };
+    let leave = {
+        let episode_id = episode_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                let response = Request::post(&format!("/api/participant/{episode_id}/leave"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+                status.set(Some(if response.is_ok_and(|response| response.ok()) {
+                    "You left the queue".into()
+                } else {
+                    "Unable to leave the queue".into()
+                }));
+            });
+        }
+    };
+    rsx! { section { class: "panel waiting-founder", h2 { "You are in the founder queue" }, if let Some(entry) = entry { p { "Queue position: {entry.position + 1} of {items.len()}" } p { "Waiting since: {entry.created_at}" } p { "Project: {entry.project}" } p { class: "muted", "State: {entry.state}" } button { disabled: entry.state != "INVITED" && entry.state != "RECALL_REQUESTED", onclick: ready, "I'm ready" } } else { p { class: "error", "Your queue entry is no longer active." } } button { onclick: leave, "Leave queue" } if let Some(message)=status(){p{class:"status","{message}"}} } }
 }
 #[component]
 fn Room(id: String) -> Element {
@@ -1075,6 +1246,60 @@ async fn fetch_episode(id: &str) -> Result<Episode, String> {
         .json::<Episode>()
         .await
         .map_err(|_| "The server returned invalid episode data".to_string())
+}
+
+async fn fetch_queue(id: &str) -> Result<Vec<QueueEntry>, String> {
+    let response = Request::get(&format!("/api/episodes/{id}/queue"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the queue service".to_owned())?;
+    if !response.ok() {
+        return Err(format!("Queue request failed ({})", response.status()));
+    }
+    let value = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| "Invalid queue response".to_owned())?;
+    serde_json::from_value(value["items"].clone()).map_err(|_| "Invalid queue items".to_owned())
+}
+
+async fn transition_queue_request(
+    episode_id: &str,
+    entry_id: &str,
+    state: &str,
+) -> Result<(), String> {
+    let response = Request::post(&format!(
+        "/api/episodes/{episode_id}/queue/{entry_id}/transition"
+    ))
+    .credentials(web_sys::RequestCredentials::Include)
+    .header("content-type", "application/json")
+    .body(serde_json::json!({"state":state}).to_string())
+    .map_err(|_| "Unable to create queue request".to_owned())?
+    .send()
+    .await
+    .map_err(|_| "Unable to reach the queue service".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!("Queue transition failed ({})", response.status()))
+    }
+}
+
+async fn reorder_queue_request(episode_id: &str, ids: Vec<String>) -> Result<(), String> {
+    let response = Request::post(&format!("/api/episodes/{episode_id}/queue/reorder"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"ids":ids}).to_string())
+        .map_err(|_| "Unable to create queue request".to_owned())?
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the queue service".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!("Queue reorder failed ({})", response.status()))
+    }
 }
 
 async fn fetch_invitations(id: &str) -> Result<Vec<Invitation>, String> {

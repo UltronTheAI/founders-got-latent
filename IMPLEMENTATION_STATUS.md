@@ -33,10 +33,14 @@ This file records verified implementation state. It must be updated as features 
 - Phase 5 signaling backend: Socketioxide 0.19.1 is mounted on the Axum service with cookie-authenticated namespace connections, authenticated episode room joins, bounded signaling payloads, presence snapshots, presence disconnect cleanup, private target forwarding for offers/answers/ICE/media-control events, and waiting-room isolation. Unauthenticated, cross-episode, unrelated-target and waiting-founder private-media signaling attempts are rejected.
 - Phase 5 ICE configuration: authenticated `/api/participant/ice` returns configured STUN/TURN servers without exposing them to unauthenticated callers. `FGL_STUN_SERVERS`, `FGL_TURN_URL`, `FGL_TURN_USERNAME` and `FGL_TURN_CREDENTIAL` are supported; Cloudflare Tunnel is not used as a media relay.
 - Phase 5 browser transport: Rust/WASM includes a Socket.IO Engine.IO WebSocket client and a bounded four-peer browser mesh wrapper with perfect-negotiation collision handling, SDP offer/answer, trickle ICE, remote stream attachment, connection-state reporting, sender track replacement and browser screen-share track termination fallback.
+- Phase 6 queue persistence: episode queue entries now use an explicit lifecycle state machine with validated WAITING, INVITED, READY, ON_STAGE, PRESENTING, COMPLETED, SKIPPED, DISCONNECTED, DECLINED and RECALL_REQUESTED transitions.
+- Phase 6 atomic admission: SQLite transactions and a partial unique active-founder index enforce at most one ON_STAGE/PRESENTING founder; concurrent admission is covered by an integration test.
+- Phase 6 host controls: authenticated queue transition, reorder, randomize and announcement endpoints are Socket.IO-broadcast to authorized waiting and stage rooms. The obsolete unauthenticated queue-insertion endpoint was removed; founder queue entries are created during authorized invitation redemption.
+- Phase 6 founder waiting UI: waiting founders can inspect their queue entry, send READY, leave the queue, use their pre-join media controls and receive authorized realtime status/announcement events. The studio exposes queue admission, reorder, randomize, return, recall and completion controls.
 
 ## Last verified tests and builds
 
-- `cargo test --locked --workspace`: 11 tests passed (7 core, 4 server).
+- `cargo test --locked --workspace`: 13 tests passed (9 core, 4 server), including invalid queue transitions and concurrent admission.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
 - `cargo build --locked --release --workspace`: passed.
 - `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed.
@@ -52,12 +56,15 @@ This file records verified implementation state. It must be updated as features 
 - `cargo test --locked --workspace`: 11 tests passed after Phase 5 dependency integration.
 - `cargo build --locked --release --workspace`: passed after Phase 5 changes.
 - Runtime smoke: release server started on `127.0.0.1:7777`; `/health/live` returned 200 and unauthenticated `/api/participant/ice` returned 401.
+- Phase 6 runtime smoke: release server started on `127.0.0.1:7777`; live/readiness returned 200, SPA refresh returned 200, and the protected queue API rejected unauthenticated access.
+- Phase 6 Chromium smoke: authenticated admin login, episode creation, episode detail navigation and verification of nine generated invitation slots succeeded against the running server. Screenshots were captured in the ignored `target/` validation area. This run used a manually WASM-bound bundle because `dx build` was blocked by unavailable dependency downloads.
 - `cargo xtask frontend`: currently blocked in this environment because the installed Dioxus CLI 0.7.11 detects the published workspace Dioxus 0.7.10 mismatch and its automatic `wasm-bindgen-cli` bootstrap cannot download the GitHub artifact. The updated UI WASM was nevertheless compiled with Cargo and manually bound with the already-installed `wasm-bindgen 0.2.130`; `cargo xtask validate-frontend` passed against that bundle.
 - Phase 4 browser media verification: not completed in this environment. The Playwright CLI package could not be launched because `npx` stalled while resolving the package, and the Dioxus CLI rebuild is blocked as above. No synthetic or fake media success was recorded.
 
 ## Pending features
 
 - Participant profile image display inside participant rooms and final broadcast overlays.
+- Duplicate-tab ownership, automatic browser signaling reconnect/ICE restart UI, and multi-context queue admission/reconnect browser validation.
 - Full camera/microphone device checks and browser media onboarding; participant session creation, cookie persistence and `/api/participant/session` reconnection validation are implemented.
 - Browser-level verification on real webcam/microphone hardware, including device switching, mute/camera toggles, speaker routing and cleanup after navigation.
 - Independent-browser WebRTC transmission, screen-share reception, disconnect/reconnect and TURN relay validation.
@@ -70,6 +77,7 @@ This file records verified implementation state. It must be updated as features 
 - The installed Dioxus CLI is 0.7.11 while the latest published compatible workspace Dioxus dependencies available to Cargo are 0.7.10. An attempted 0.7.11 dependency alignment was rejected because that version is not published. The CLI's current rebuild also cannot bootstrap wasm-bindgen-cli because GitHub download access is unavailable in this environment.
 - WebRTC remote-network validation requires reachable STUN/TURN infrastructure and browser media permissions.
 - Phase 5 browser validation is not claimed: Playwright could not be launched because `npx` stalled resolving the CLI package in this environment. Actual remote-network validation additionally requires a reachable TURN service for restrictive NAT/firewall paths; Cloudflare Tunnel only carries HTTP/WebSocket signaling.
+- The requested multi-context Phase 6 browser test was not completed: the installed Chromium Python runner could authenticate and create an episode, but the environment did not provide a stable second independent participant context/media-device run. No WebRTC or queue admission browser success is claimed from that partial smoke.
 - FFmpeg, local AI models and NVIDIA encoder availability must be validated on the deployment host before media claims are made.
 - The browser build was validated with the installed CLI, but its development bundle still emits the Dioxus rebuild toast and browser-console noise; a production `dx build --release` bundle should be selected once the CLI/framework versions are intentionally aligned.
 

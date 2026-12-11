@@ -194,6 +194,7 @@ mod browser {
             let mesh_for_message = mesh_cell.clone();
             let socket_for_message = socket_cell.clone();
             let episode_for_message = episode_id.clone();
+            let state_for_message = on_state.clone();
             let message = Closure::wrap(Box::new(move |event: JsValue| {
                 let Ok(event) = event.dyn_into::<MessageEvent>() else {
                     return;
@@ -215,7 +216,16 @@ mod browser {
                     if let Ok(packet) = serde_json::from_str::<Value>(data) {
                         let event_name = packet[0].as_str().unwrap_or_default();
                         let payload = &packet[1];
-                        if event_name == "presence.snapshot" || event_name == "presence.joined" {
+                        if event_name == "host.announcement" {
+                            state_for_message(format!(
+                                "Host announcement: {}",
+                                payload["message"].as_str().unwrap_or("(empty)")
+                            ));
+                        } else if event_name == "queue.updated" {
+                            state_for_message("Queue updated by the host".into());
+                        } else if event_name == "presence.snapshot"
+                            || event_name == "presence.joined"
+                        {
                             let items = payload
                                 .as_array()
                                 .cloned()
