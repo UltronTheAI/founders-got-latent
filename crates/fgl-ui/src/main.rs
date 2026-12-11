@@ -183,6 +183,14 @@ fn Admin() -> Element {
             .await
             .ok()
     });
+    let dashboard = use_resource(|| async {
+        let response = Request::get("/api/dashboard")
+            .credentials(web_sys::RequestCredentials::Include)
+            .send()
+            .await
+            .ok()?;
+        response.json::<serde_json::Value>().await.ok()
+    });
     let host = profile
         .read()
         .as_ref()
@@ -217,9 +225,42 @@ fn Admin() -> Element {
             }
         })
         .unwrap_or("Checking");
+    let total_episodes = dashboard
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| value["total_episodes"].as_i64())
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "Unavailable".into());
+    let waiting = dashboard
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| {
+            Some(format!(
+                "{}/{}",
+                value["waiting_founders"].as_i64()?,
+                value["max_waiting_founders"].as_i64()?
+            ))
+        })
+        .unwrap_or_else(|| "Unavailable".into());
+    let connected = dashboard
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| value["connected_participants"].as_u64())
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "Unavailable".into());
+    let recording = dashboard
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| value["recording_episodes"].as_i64())
+        .map(|value| if value > 0 { "Recording" } else { "Idle" })
+        .unwrap_or("Unavailable");
     rsx! { Page { title: "Overview", subtitle: "Your production system at a glance.",
-        div { class: "metrics", Metric { label: "Current episode", value: current } Metric { label: "Host", value: host } Metric { label: "GPU", value: gpu.to_string() } Metric { label: "FFmpeg", value: ffmpeg.to_string() } }
-        div { class: "panel-grid", Panel { title: "Episode queue", body: "Create an episode to begin managing invitations and the founder queue." } Panel { title: "System health", body: "SQLite readiness and media-tool availability are reported by the backend." } }
+        div { class: "metrics", Metric { label: "Current episode", value: current } Metric { label: "Total episodes", value: total_episodes } Metric { label: "Waiting founders", value: waiting } Metric { label: "Connected participants", value: connected } Metric { label: "Recording", value: recording.to_string() } Metric { label: "Host", value: host } Metric { label: "GPU", value: gpu.to_string() } Metric { label: "FFmpeg", value: ffmpeg.to_string() } }
+        div { class: "panel-grid", Panel { title: "Episode queue", body: "Queue statistics are loaded from SQLite." } Panel { title: "System health", body: "SQLite readiness and media-tool availability are reported by the backend." } }
     } }
 }
 
@@ -290,9 +331,66 @@ fn Episodes() -> Element {
         if let Some(Err(message)) = episodes.read().as_ref() { p { class: "error", "{message}" } }
         if let Some(Ok(items)) = episodes.read().as_ref() {
             if items.is_empty() { section { class: "panel empty-state", h2 { "No episodes yet" }, p { class: "muted", "Create your first episode above." } } }
-            if !items.is_empty() { section { class: "panel", h2 { "Episodes" }, div { class: "episode-list", for item in items.iter() { article { class: "episode-card", h3 { "Episode {item.number}: {item.title}" }, p { class: "muted", "{item.state}" }, p { "{item.description}" }, div { class: "actions", Link { to: Route::EpisodeDetails { id: item.id.clone() }, "Open" } Link { to: Route::Studio { id: item.id.clone() }, "Open Studio" } Link { to: Route::Invitations {}, "Manage Participants" } } } } } } }
+            if !items.is_empty() { section { class: "panel", h2 { "Episodes" }, div { class: "episode-list", for item in items.iter().cloned() { EpisodeCard { item, on_changed: move |_| refresh += 1 } } } } }
         }
     } }
+}
+
+#[component]
+fn EpisodeCard(item: Episode, on_changed: EventHandler<()>) -> Element {
+    let id = item.id.clone();
+    let edit_id = id.clone();
+    let edit_click = id.clone();
+    let studio_id = id.clone();
+    let studio_click = id.clone();
+    let participants_click = id.clone();
+    let invitations_click = id.clone();
+    let recordings_click = id.clone();
+    let archive_id = id.clone();
+    let delete_id = id.clone();
+    let archive_changed = on_changed;
+    let delete_changed = on_changed;
+    let archive = move |_| {
+        let id = archive_id.clone();
+        if web_sys::window().is_some_and(|window| {
+            window
+                .confirm_with_message("Archive this episode?")
+                .unwrap_or(false)
+        }) {
+            let on_changed = archive_changed;
+            spawn(async move {
+                if Request::post(&format!("/api/episodes/{id}/archive"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.ok())
+                {
+                    on_changed.call(());
+                }
+            });
+        }
+    };
+    let remove = move |_| {
+        let id = delete_id.clone();
+        if web_sys::window().is_some_and(|window| {
+            window
+                .confirm_with_message("Delete this episode permanently? This cannot be undone.")
+                .unwrap_or(false)
+        }) {
+            let on_changed = delete_changed;
+            spawn(async move {
+                if Request::delete(&format!("/api/episodes/{id}"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.ok())
+                {
+                    on_changed.call(());
+                }
+            });
+        }
+    };
+    rsx! { article { class: "episode-card", h3 { "Episode {item.number}: {item.title}" }, p { class: "muted", "{item.state}" }, p { "{item.description}" }, div { class: "actions", Link { to: Route::EpisodeDetails { id: edit_id }, onclick: move |_| persist_selected_episode(&edit_click), "Edit episode" } Link { to: Route::Studio { id: studio_id }, onclick: move |_| persist_selected_episode(&studio_click), "Open studio" } Link { to: Route::Invitations {}, onclick: move |_| persist_selected_episode(&participants_click), "Manage participants" } Link { to: Route::Invitations {}, onclick: move |_| persist_selected_episode(&invitations_click), "Manage invitations" } Link { to: Route::Recordings {}, onclick: move |_| persist_selected_episode(&recordings_click), "View recordings" } button { onclick: archive, "Archive" } button { onclick: remove, "Delete" } } } }
 }
 
 #[component]
@@ -326,12 +424,7 @@ fn EpisodeDetails(id: String) -> Element {
     let episode_id = id.clone();
     let episode = use_resource(move || {
         let id = episode_id.clone();
-        async move {
-            fetch_episodes()
-                .await
-                .ok()
-                .and_then(|items| items.into_iter().find(|item| item.id == id))
-        }
+        async move { fetch_episode(&id).await }
     });
     let invitations = use_resource(move || {
         let id = id.clone();
@@ -339,12 +432,95 @@ fn EpisodeDetails(id: String) -> Element {
     });
     rsx! { Page { title: "Episode details", subtitle: "Review participants, invitations and studio controls.",
         if episode.read().is_none() { p { class: "muted", "Loading episode…" } }
-        if let Some(Some(item)) = episode.read().as_ref() { section { class: "panel", h2 { "Episode {item.number}: {item.title}" }, p { "{item.description}" }, p { class: "muted", "State: {item.state}" }, div { class: "actions", Link { to: Route::Studio { id: item.id.clone() }, "Open Studio" } Link { to: Route::Invitations {}, "Manage Participants" } } } }
-        if let Some(None) = episode.read().as_ref() { p { class: "error", "Episode not found or could not be loaded." } }
+        if let Some(Err(message)) = episode.read().as_ref() { p { class: "error", "{message}" } }
+        if let Some(Ok(item)) = episode.read().as_ref() { EpisodeEditor { item: item.clone() } }
         if invitations.read().is_none() { p { class: "muted", "Loading participant slots…" } }
         if let Some(Err(message)) = invitations.read().as_ref() { p { class: "error", "{message}" } }
         if let Some(Ok(items)) = invitations.read().as_ref() { section { class: "panel", h2 { "Participant slots ({items.len()})" }, for item in items { div { class: "status-row", span { "{item.slot_label}" }, span { class: "muted", "{item.kind} · {item.designation} · {item.company}" } } } } }
     } }
+}
+
+#[component]
+fn EpisodeEditor(item: Episode) -> Element {
+    let nav = use_navigator();
+    let mut title = use_signal(|| item.title.clone());
+    let mut number = use_signal(|| item.number.to_string());
+    let mut description = use_signal(|| item.description.clone());
+    let mut scheduled_at = use_signal(|| item.scheduled_at.clone().unwrap_or_default());
+    let mut status = use_signal(|| None::<String>);
+    let save_id = item.id.to_string();
+    let state_id = item.id.to_string();
+    let archive_id = item.id.to_string();
+    let delete_id = item.id.to_string();
+    let save = move |_| {
+        let id = save_id.clone();
+        let body = serde_json::json!({"number":number.read().parse::<i64>().unwrap_or(0),"title":title.read().clone(),"description":description.read().clone(),"scheduled_at":if scheduled_at.read().is_empty(){serde_json::Value::Null}else{serde_json::Value::String(scheduled_at.read().clone())}}).to_string();
+        spawn(async move {
+            let response = Request::put(&format!("/api/episodes/{id}"))
+                .credentials(web_sys::RequestCredentials::Include)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap()
+                .send()
+                .await;
+            status.set(Some(if response.is_ok_and(|r| r.ok()) {
+                "Episode saved".into()
+            } else {
+                "Unable to save episode".into()
+            }));
+        });
+    };
+    let change_state = move |event: Event<FormData>| {
+        let id = state_id.clone();
+        let next = event.value();
+        spawn(async move {
+            let _ = Request::post(&format!("/api/episodes/{id}/state"))
+                .credentials(web_sys::RequestCredentials::Include)
+                .header("content-type", "application/json")
+                .body(serde_json::json!({"state":next}).to_string())
+                .unwrap()
+                .send()
+                .await;
+        });
+    };
+    let archive = move |_| {
+        let id = archive_id.clone();
+        if web_sys::window().is_some_and(|window| {
+            window
+                .confirm_with_message("Archive this episode?")
+                .unwrap_or(false)
+        }) {
+            spawn(async move {
+                let _ = Request::post(&format!("/api/episodes/{id}/archive"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+            });
+        }
+    };
+    let remove = move |_| {
+        let id = delete_id.clone();
+        let nav = nav;
+        if web_sys::window().is_some_and(|window| {
+            window
+                .confirm_with_message("Delete this episode permanently?")
+                .unwrap_or(false)
+        }) {
+            spawn(async move {
+                if Request::delete(&format!("/api/episodes/{id}"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.ok())
+                {
+                    nav.push(Route::Episodes {});
+                }
+            });
+        }
+    };
+    rsx! { section { class: "panel form", h2 { "Episode {item.number}: {item.title}" }, input { placeholder: "Episode number", value: "{number}", oninput: move |e| number.set(e.value()) }, input { placeholder: "Episode title", value: "{title}", oninput: move |e| title.set(e.value()) }, textarea { placeholder: "Description", value: "{description}", oninput: move |e| description.set(e.value()) }, input { r#type: "datetime-local", value: "{scheduled_at}", oninput: move |e| scheduled_at.set(e.value()) }, button { onclick: save, "Save episode" }, if let Some(message)=status(){ p { class: "status", "{message}" } } }
+        section { class: "panel", p { class: "muted", "Current state: {item.state}" }, label { "Episode status " select { value: "{item.state}", onchange: change_state, option { value: "DRAFT", "Draft" } option { value: "SCHEDULED", "Scheduled" } option { value: "READY", "Ready" } option { value: "LIVE", "Live" } option { value: "RECORDING", "Recording" } option { value: "PROCESSING", "Processing" } option { value: "COMPLETED", "Completed" } option { value: "ARCHIVED", "Archived" } } } div { class: "actions", Link { to: Route::Studio { id: item.id.clone() }, "Open studio" } Link { to: Route::Invitations {}, "Manage participants" } Link { to: Route::Invitations {}, "Manage invitations" } Link { to: Route::Recordings {}, "View recordings" } button { onclick: archive, "Archive" } button { onclick: remove, "Delete" } } }
+    }
 }
 
 #[component]
@@ -361,6 +537,7 @@ fn Settings() -> Element {
     let mut display_name = use_signal(String::new);
     let mut designation = use_signal(String::new);
     let mut company = use_signal(String::new);
+    let mut biography = use_signal(String::new);
     let mut mode = use_signal(|| "public".to_string());
     let mut status = use_signal(|| None::<String>);
     let load = use_resource(move || async move {
@@ -374,10 +551,11 @@ fn Settings() -> Element {
             display_name.set(profile["display_name"].as_str().unwrap_or_default().into());
             designation.set(profile["designation"].as_str().unwrap_or_default().into());
             company.set(profile["company"].as_str().unwrap_or_default().into());
+            biography.set(profile["biography"].as_str().unwrap_or_default().into());
         }
     });
     let save = move |_| {
-        let body = serde_json::json!({"full_name":full_name.read().clone(),"display_name":display_name.read().clone(),"designation":designation.read().clone(),"company":company.read().clone(),"biography":"","website":""});
+        let body = serde_json::json!({"full_name":full_name.read().clone(),"display_name":display_name.read().clone(),"designation":designation.read().clone(),"company":company.read().clone(),"biography":biography.read().clone(),"website":""});
         spawn(async move {
             let response = Request::put("/api/profile")
                 .credentials(web_sys::RequestCredentials::Include)
@@ -411,7 +589,7 @@ fn Settings() -> Element {
         });
     };
     let _ = &load;
-    rsx! { Page { title: "Settings", subtitle: "Host profile and invitation behavior.", section { class: "panel form", h2 { "Host profile" } input { placeholder: "Full name", value: "{full_name}", oninput: move |e| full_name.set(e.value()) } input { placeholder: "Display name", value: "{display_name}", oninput: move |e| display_name.set(e.value()) } input { placeholder: "Designation", value: "{designation}", oninput: move |e| designation.set(e.value()) } input { placeholder: "Company", value: "{company}", oninput: move |e| company.set(e.value()) } button { onclick: save, "Save host profile" } h2 { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| mode.set(e.value()), option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } button { onclick: save_mode, "Save URL mode" } if let Some(message)=status(){p{class:"status","{message}"}} } } }
+    rsx! { Page { title: "Settings", subtitle: "Host profile and invitation behavior.", section { class: "panel form", h2 { "Host profile" } input { placeholder: "Full name", value: "{full_name}", oninput: move |e| full_name.set(e.value()) } input { placeholder: "Display name", value: "{display_name}", oninput: move |e| display_name.set(e.value()) } input { placeholder: "Designation", value: "{designation}", oninput: move |e| designation.set(e.value()) } input { placeholder: "Company", value: "{company}", oninput: move |e| company.set(e.value()) } textarea { placeholder: "Biography", value: "{biography}", oninput: move |e| biography.set(e.value()) } button { onclick: save, "Save host profile" } h2 { "Profile picture" } form { method: "post", action: "/api/profile/picture", enctype: "multipart/form-data", input { r#type: "file", name: "file", accept: "image/jpeg,image/png,image/webp" } button { r#type: "submit", "Upload profile picture" } } p { class: "muted", "JPEG, PNG or WebP; maximum 5 MB." } h2 { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| mode.set(e.value()), option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } button { onclick: save_mode, "Save URL mode" } if let Some(message)=status(){p{class:"status","{message}"}} } } }
 }
 #[component]
 fn Join(code: String) -> Element {
@@ -458,6 +636,21 @@ async fn fetch_episodes() -> Result<Vec<Episode>, String> {
     }
     response
         .json::<Vec<Episode>>()
+        .await
+        .map_err(|_| "The server returned invalid episode data".to_string())
+}
+
+async fn fetch_episode(id: &str) -> Result<Episode, String> {
+    let response = Request::get(&format!("/api/episodes/{id}"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the server".to_string())?;
+    if !response.ok() {
+        return Err(format!("Episode request failed ({})", response.status()));
+    }
+    response
+        .json::<Episode>()
         .await
         .map_err(|_| "The server returned invalid episode data".to_string())
 }

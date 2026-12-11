@@ -251,6 +251,21 @@ pub struct Episode {
     pub created_at: String,
     pub updated_at: String,
 }
+
+pub const EPISODE_STATES: [&str; 8] = [
+    "DRAFT",
+    "SCHEDULED",
+    "READY",
+    "LIVE",
+    "RECORDING",
+    "PROCESSING",
+    "COMPLETED",
+    "ARCHIVED",
+];
+
+fn valid_episode_state(state: &str) -> bool {
+    EPISODE_STATES.contains(&state)
+}
 #[derive(Debug, Serialize)]
 pub struct QueueEntry {
     pub id: Uuid,
@@ -321,6 +336,141 @@ pub async fn create_episode_with_slots(
         },
         slots,
     ))
+}
+
+pub async fn update_episode(
+    db: &SqlitePool,
+    episode_id: Uuid,
+    number: i64,
+    title: &str,
+    description: &str,
+    scheduled_at: Option<&str>,
+) -> Result<Episode> {
+    let mut tx = db.begin().await?;
+    let updated_at = now();
+    let result = sqlx::query(
+        "UPDATE episodes SET number=?,title=?,description=?,scheduled_at=?,updated_at=? WHERE id=?",
+    )
+    .bind(number)
+    .bind(title.trim())
+    .bind(description.trim())
+    .bind(scheduled_at)
+    .bind(&updated_at)
+    .bind(episode_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        anyhow::bail!("episode not found")
+    }
+    sqlx::query("INSERT INTO episode_events (episode_id,kind,payload,created_at) VALUES (?,?,?,?)")
+        .bind(episode_id.to_string())
+        .bind("episode.updated")
+        .bind(
+            serde_json::json!({"number":number,"title":title,"scheduled_at":scheduled_at})
+                .to_string(),
+        )
+        .bind(&updated_at)
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
+        "SELECT number,title,description,state,created_at,updated_at FROM episodes WHERE id=?",
+    )
+    .bind(episode_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Episode {
+        id: episode_id,
+        number: row.0,
+        title: row.1,
+        description: row.2,
+        state: row.3,
+        created_at: row.4,
+        updated_at: row.5,
+    })
+}
+
+pub async fn transition_episode(db: &SqlitePool, episode_id: Uuid, state: &str) -> Result<Episode> {
+    if !valid_episode_state(state) {
+        anyhow::bail!("invalid episode state")
+    }
+    let mut tx = db.begin().await?;
+    let updated_at = now();
+    let result = sqlx::query("UPDATE episodes SET state=?,updated_at=? WHERE id=?")
+        .bind(state)
+        .bind(&updated_at)
+        .bind(episode_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    if result.rows_affected() != 1 {
+        anyhow::bail!("episode not found")
+    }
+    sqlx::query("INSERT INTO episode_events (episode_id,kind,payload,created_at) VALUES (?,?,?,?)")
+        .bind(episode_id.to_string())
+        .bind("episode.state_changed")
+        .bind(serde_json::json!({"state":state}).to_string())
+        .bind(&updated_at)
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
+        "SELECT number,title,description,state,created_at,updated_at FROM episodes WHERE id=?",
+    )
+    .bind(episode_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Episode {
+        id: episode_id,
+        number: row.0,
+        title: row.1,
+        description: row.2,
+        state: row.3,
+        created_at: row.4,
+        updated_at: row.5,
+    })
+}
+
+pub async fn delete_episode(db: &SqlitePool, episode_id: Uuid) -> Result<()> {
+    let mut tx = db.begin().await?;
+    let state: Option<(String,)> = sqlx::query_as("SELECT state FROM episodes WHERE id=?")
+        .bind(episode_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some((state,)) = state else {
+        anyhow::bail!("episode not found")
+    };
+    if state == "RECORDING" || state == "PROCESSING" {
+        anyhow::bail!("active episode cannot be deleted")
+    }
+    let jobs: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM processing_jobs WHERE episode_id=? AND state IN ('PENDING','RUNNING')").bind(episode_id.to_string()).fetch_one(&mut *tx).await?;
+    if jobs.0 > 0 {
+        anyhow::bail!("episode has active processing jobs")
+    }
+    for table in [
+        "invitations",
+        "queue_entries",
+        "participant_profiles",
+        "episode_events",
+        "processing_jobs",
+    ] {
+        let sql = match table {
+            "invitations" => "DELETE FROM invitations WHERE episode_id=?",
+            "queue_entries" => "DELETE FROM queue_entries WHERE episode_id=?",
+            "participant_profiles" => "DELETE FROM participant_profiles WHERE episode_id=?",
+            "episode_events" => "DELETE FROM episode_events WHERE episode_id=?",
+            _ => "DELETE FROM processing_jobs WHERE episode_id=?",
+        };
+        sqlx::query(sql)
+            .bind(episode_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM episodes WHERE id=?")
+        .bind(episode_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 pub async fn create_invitation(
     db: &SqlitePool,
@@ -490,6 +640,28 @@ mod tests {
         .unwrap();
         assert_eq!(guests.0, 2);
         assert_eq!(founders.0, 7);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn episode_update_state_and_delete_are_transactional() {
+        let db = test_db().await;
+        let episode = create_episode(&db, 3, "Before", "old").await.unwrap();
+        let updated = update_episode(&db, episode.id, 4, "After", "new", None)
+            .await
+            .unwrap();
+        assert_eq!(updated.title, "After");
+        let transitioned = transition_episode(&db, episode.id, "SCHEDULED")
+            .await
+            .unwrap();
+        assert_eq!(transitioned.state, "SCHEDULED");
+        delete_episode(&db, episode.id).await.unwrap();
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM episodes WHERE id=?")
+            .bind(episode.id.to_string())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 0);
         db.close().await;
     }
 

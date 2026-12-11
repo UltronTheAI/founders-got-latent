@@ -15,6 +15,8 @@ pub struct Episode {
     pub title: String,
     pub description: String,
     pub state: String,
+    #[serde(default)]
+    pub scheduled_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

@@ -1,15 +1,16 @@
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Multipart, Path, State},
     http::{HeaderMap, StatusCode, Uri, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, get_service, post},
 };
 use fgl_core::{
-    AppState, Config, Event, Storage, create_episode_with_slots, create_invitation, join_queue,
-    open_database, queue, redeem_invitation,
+    AppState, Config, Event, Storage, create_episode_with_slots, create_invitation, delete_episode,
+    join_queue, open_database, queue, redeem_invitation, secure_code, transition_episode,
+    update_episode,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,6 +38,17 @@ struct EpisodeInput {
     number: i64,
     title: String,
     description: Option<String>,
+}
+#[derive(Deserialize)]
+struct EpisodeUpdateInput {
+    number: i64,
+    title: String,
+    description: Option<String>,
+    scheduled_at: Option<String>,
+}
+#[derive(Deserialize)]
+struct EpisodeStateInput {
+    state: String,
 }
 #[derive(Deserialize)]
 struct JoinInput {
@@ -107,6 +119,12 @@ fn build_router(state: ServerState) -> Router {
     let protected = Router::new()
         .route("/api/episodes", get(get_episodes).post(new_episode))
         .route(
+            "/api/episodes/{id}",
+            get(get_episode).put(edit_episode).delete(remove_episode),
+        )
+        .route("/api/episodes/{id}/state", post(set_episode_state))
+        .route("/api/episodes/{id}/archive", post(archive_episode))
+        .route(
             "/api/episodes/{id}/invitations",
             get(get_invitations).post(invite),
         )
@@ -117,8 +135,15 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/episodes/{id}/queue", get(get_queue))
         .route("/api/session", get(session))
         .route("/api/profile", get(profile).put(update_profile))
+        .route(
+            "/api/profile/picture",
+            get(profile_picture)
+                .post(upload_profile_picture)
+                .delete(delete_profile_picture),
+        )
         .route("/api/settings", get(settings).put(update_settings))
         .route("/api/diagnostics", get(diagnostics))
+        .route("/api/dashboard", get(dashboard))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/health/live", get(live))
@@ -146,12 +171,7 @@ fn frontend_dir() -> PathBuf {
     if let Ok(path) = std::env::var("FGL_FRONTEND_DIR") {
         return PathBuf::from(path);
     }
-    let release = PathBuf::from("target/dx/fgl-ui/release/web/public");
-    if release.join("index.html").exists() {
-        release
-    } else {
-        PathBuf::from("target/dx/fgl-ui/debug/web/public")
-    }
+    PathBuf::from("target/dx/fgl-ui/debug/web/public")
 }
 
 async fn frontend_fallback(uri: Uri) -> Response {
@@ -285,22 +305,30 @@ async fn session() -> impl IntoResponse {
 }
 
 async fn profile(State(s): State<ServerState>) -> impl IntoResponse {
-    let row = sqlx::query_as::<_, (String, String, String, String, String, String)>(
-        "SELECT full_name,display_name,designation,company,biography,website FROM host_profiles WHERE id=1",
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String, Option<String>)>(
+        "SELECT full_name,display_name,designation,company,biography,website,profile_object_key FROM host_profiles WHERE id=1",
     )
     .fetch_optional(&s.app.db)
     .await;
     match row {
-        Ok(Some((full_name, display_name, designation, company, biography, website))) => (
+        Ok(Some((
+            full_name,
+            display_name,
+            designation,
+            company,
+            biography,
+            website,
+            profile_object_key,
+        ))) => (
             StatusCode::OK,
             axum::Json(
-                json!({"full_name":full_name,"display_name":display_name,"designation":designation,"company":company,"biography":biography,"website":website}),
+                json!({"full_name":full_name,"display_name":display_name,"designation":designation,"company":company,"biography":biography,"website":website,"profile_object_key":profile_object_key}),
             ),
         ),
         Ok(None) => (
             StatusCode::OK,
             axum::Json(
-                json!({"full_name":"","display_name":"","designation":"","company":"","biography":"","website":""}),
+                json!({"full_name":"","display_name":"","designation":"","company":"","biography":"","website":"","profile_object_key":null}),
             ),
         ),
         Err(_) => (
@@ -328,6 +356,167 @@ async fn update_profile(
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({"error":"unable to save host profile"})),
         ),
+    }
+}
+
+async fn upload_profile_picture(
+    State(s): State<ServerState>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let Some(field) = multipart.next_field().await.ok().flatten() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"profile image is required"})),
+        )
+            .into_response();
+    };
+    let mime = field
+        .content_type()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let extension = match mime.as_str() {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        _ => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(json!({"error":"only JPEG, PNG and WebP images are accepted"})),
+            )
+                .into_response();
+        }
+    };
+    let bytes = match field.bytes().await {
+        Ok(bytes) if bytes.len() <= 5 * 1024 * 1024 => bytes,
+        Ok(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({"error":"profile images are limited to 5 MB"})),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error":"unable to read profile image"})),
+            )
+                .into_response();
+        }
+    };
+    let valid_signature = match extension {
+        "jpg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "webp" => bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP",
+        _ => false,
+    };
+    if !valid_signature {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            axum::Json(json!({"error":"image bytes do not match the declared format"})),
+        )
+            .into_response();
+    }
+    let key = format!("profiles/host-{}.{}", secure_code(), extension);
+    if s._storage.put("thumbnails", &key, &bytes).await.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to store profile image"})),
+        )
+            .into_response();
+    }
+    let old = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT profile_object_key FROM host_profiles WHERE id=1",
+    )
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let result = sqlx::query("INSERT INTO host_profiles (id,full_name,display_name,designation,company,biography,website,profile_object_key,updated_at) VALUES (1,'','','','','','',?,?) ON CONFLICT(id) DO UPDATE SET profile_object_key=excluded.profile_object_key,updated_at=excluded.updated_at")
+        .bind(&key).bind(fgl_core::now()).execute(&s.app.db).await;
+    if result.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to persist profile image"})),
+        )
+            .into_response();
+    }
+    if let Some(old) = old
+        && old != key
+    {
+        let _ = tokio::fs::remove_file(
+            s._storage
+                .object_path("thumbnails", &old)
+                .unwrap_or_default(),
+        )
+        .await;
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({"saved":true,"profile_object_key":key})),
+    )
+        .into_response()
+}
+
+async fn profile_picture(State(s): State<ServerState>) -> impl IntoResponse {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT profile_object_key FROM host_profiles WHERE id=1",
+    )
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let Some(key) = key else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"profile image not found"})),
+        )
+            .into_response();
+    };
+    let Ok(path) = s._storage.object_path("thumbnails", &key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            let mime = if key.ends_with(".png") {
+                "image/png"
+            } else if key.ends_with(".webp") {
+                "image/webp"
+            } else {
+                "image/jpeg"
+            };
+            ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn delete_profile_picture(State(s): State<ServerState>) -> impl IntoResponse {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT profile_object_key FROM host_profiles WHERE id=1",
+    )
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if let Some(key) = key
+        && let Ok(path) = s._storage.object_path("thumbnails", &key)
+    {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    match sqlx::query("UPDATE host_profiles SET profile_object_key=NULL,updated_at=? WHERE id=1")
+        .bind(fgl_core::now())
+        .execute(&s.app.db)
+        .await
+    {
+        Ok(_) => (StatusCode::OK, axum::Json(json!({"deleted":true}))).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to remove profile image"})),
+        )
+            .into_response(),
     }
 }
 
@@ -577,8 +766,8 @@ async fn update_invitation(
 }
 
 async fn get_episodes(State(s): State<ServerState>) -> impl IntoResponse {
-    let result = sqlx::query_as::<_, (String, i64, String, String, String, String, String)>(
-        "SELECT id,number,title,description,state,created_at,updated_at FROM episodes ORDER BY number DESC",
+    let result = sqlx::query_as::<_, (String, i64, String, String, String, String, String, Option<String>)>(
+        "SELECT id,number,title,description,state,created_at,updated_at,scheduled_at FROM episodes ORDER BY number DESC,created_at DESC",
     )
     .fetch_all(&s.app.db)
     .await;
@@ -586,8 +775,8 @@ async fn get_episodes(State(s): State<ServerState>) -> impl IntoResponse {
         Ok(rows) => {
             let episodes = rows
                 .into_iter()
-                .map(|(id, number, title, description, state, created_at, updated_at)| {
-                    json!({"id":id,"number":number,"title":title,"description":description,"state":state,"created_at":created_at,"updated_at":updated_at})
+                .map(|(id, number, title, description, state, created_at, updated_at, scheduled_at)| {
+                    json!({"id":id,"number":number,"title":title,"description":description,"state":state,"created_at":created_at,"updated_at":updated_at,"scheduled_at":scheduled_at})
                 })
                 .collect::<Vec<_>>();
             (StatusCode::OK, axum::Json(json!(episodes)))
@@ -597,6 +786,167 @@ async fn get_episodes(State(s): State<ServerState>) -> impl IntoResponse {
             axum::Json(json!({"error":"unable to load episodes"})),
         ),
     }
+}
+
+async fn get_episode(Path(id): Path<String>, State(s): State<ServerState>) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invalid episode ID"})),
+        )
+            .into_response();
+    };
+    match sqlx::query_as::<_, (String, i64, String, String, String, String, String, Option<String>)>("SELECT id,number,title,description,state,created_at,updated_at,scheduled_at FROM episodes WHERE id=?")
+        .bind(episode_id.to_string()).fetch_optional(&s.app.db).await {
+        Ok(Some((id,number,title,description,state,created_at,updated_at,scheduled_at))) => (StatusCode::OK, axum::Json(json!({"id":id,"number":number,"title":title,"description":description,"state":state,"created_at":created_at,"updated_at":updated_at,"scheduled_at":scheduled_at}))).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, axum::Json(json!({"error":"episode not found"}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to load episode"}))).into_response(),
+    }
+}
+
+async fn edit_episode(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    Json(input): Json<EpisodeUpdateInput>,
+) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invalid episode ID"})),
+        )
+            .into_response();
+    };
+    if input.title.trim().is_empty() || input.number < 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"positive episode number and title are required"})),
+        )
+            .into_response();
+    }
+    match update_episode(
+        &s.app.db,
+        episode_id,
+        input.number,
+        &input.title,
+        input.description.as_deref().unwrap_or(""),
+        input.scheduled_at.as_deref(),
+    )
+    .await
+    {
+        Ok(episode) => (StatusCode::OK, axum::Json(episode)).into_response(),
+        Err(error) if error.to_string() == "episode not found" => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"episode not found"})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to update episode"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn set_episode_state(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    Json(input): Json<EpisodeStateInput>,
+) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invalid episode ID"})),
+        )
+            .into_response();
+    };
+    match transition_episode(&s.app.db, episode_id, &input.state.to_uppercase()).await {
+        Ok(episode) => (StatusCode::OK, axum::Json(episode)).into_response(),
+        Err(error) if error.to_string() == "invalid episode state" => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invalid episode state"})),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == "episode not found" => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"episode not found"})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to update episode state"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn archive_episode(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    set_episode_state(
+        Path(id),
+        State(s),
+        Json(EpisodeStateInput {
+            state: "ARCHIVED".into(),
+        }),
+    )
+    .await
+}
+
+async fn remove_episode(Path(id): Path<String>, State(s): State<ServerState>) -> impl IntoResponse {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invalid episode ID"})),
+        )
+            .into_response();
+    };
+    match delete_episode(&s.app.db, episode_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) if error.to_string() == "episode not found" => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"episode not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn dashboard(State(s): State<ServerState>) -> impl IntoResponse {
+    let episodes: (i64,) = match sqlx::query_as("SELECT COUNT(*) FROM episodes")
+        .fetch_one(&s.app.db)
+        .await
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":"unable to load dashboard statistics"})),
+            )
+                .into_response();
+        }
+    };
+    let waiting: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM queue_entries WHERE state IN ('WAITING','INVITED','READY')",
+    )
+    .fetch_one(&s.app.db)
+    .await
+    .unwrap_or((0,));
+    let active: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM queue_entries WHERE state IN ('ON_STAGE','PRESENTING')",
+    )
+    .fetch_one(&s.app.db)
+    .await
+    .unwrap_or((0,));
+    let recording: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM episodes WHERE state='RECORDING'")
+        .fetch_one(&s.app.db)
+        .await
+        .unwrap_or((0,));
+    (StatusCode::OK, axum::Json(json!({"total_episodes":episodes.0,"waiting_founders":waiting.0,"max_waiting_founders":s.app.config.max_waiting_founders,"active_founders":active.0,"recording_episodes":recording.0,"connected_participants":s.app.presence.len(),"selected_episode":null,"storage":"Available through storage health checks"}))).into_response()
 }
 async fn invite(
     Path(id): Path<String>,
@@ -818,5 +1168,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn authenticated_episode_lifecycle_persists_and_is_protected() {
+        let (router, db) = test_router().await;
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"{"number":42,"title":"Lifecycle","description":"Initial"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_body = axum::body::to_bytes(created.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let created_json: serde_json::Value = serde_json::from_slice(&created_body).unwrap();
+        let id = created_json["episode"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created_json["invitations"].as_array().unwrap().len(), 9);
+
+        let edited = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/episodes/{id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"{"number":43,"title":"Edited","description":"Updated","scheduled_at":null}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.status(), StatusCode::OK);
+        let state = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/episodes/{id}/state"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(r#"{"state":"READY"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.status(), StatusCode::OK);
+
+        let list = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/episodes")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list_json[0]["title"], "Edited");
+        assert_eq!(list_json[0]["state"], "READY");
+
+        let deleted = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/episodes/{id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM episodes WHERE id=?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 0);
     }
 }

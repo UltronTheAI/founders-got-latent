@@ -9,7 +9,7 @@ name = "fgl-server"
 path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["multipart"] }
 dashmap.workspace = true
 dotenvy = "0.15.7"
 fgl-core = { path = "../fgl-core" }
