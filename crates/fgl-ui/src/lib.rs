@@ -1,9 +1,25 @@
-//! Serializable UI state shared with the Dioxus/WASM frontend.
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UiState {
     pub episode_id: Option<String>,
     pub queue_version: u64,
     pub recording: bool,
     pub connected: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Episode {
+    pub id: String,
+    pub number: i64,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Invitation {
+    pub kind: String,
+    pub url: String,
+    pub code: String,
 }

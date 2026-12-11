@@ -3,8 +3,8 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     middleware,
-    response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    response::{IntoResponse, Response},
+    routing::{get, get_service, post},
 };
 use fgl_core::{
     AppState, Config, Event, Storage, create_episode, create_invitation, join_queue, open_database,
@@ -12,9 +12,13 @@ use fgl_core::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::broadcast;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
 use tracing::info;
 
 #[derive(Clone)]
@@ -55,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(Config::from_env());
     config.validate_admin_token()?;
     config.prepare_dirs().await?;
+    ensure_frontend_assets().await?;
     let db = open_database(&config.database_url).await?;
     let (events, _) = broadcast::channel(256);
     let app = AppState {
@@ -83,12 +88,12 @@ async fn main() -> anyhow::Result<()> {
 
 fn build_router(state: ServerState) -> Router {
     let protected = Router::new()
-        .route("/api/episodes", post(new_episode))
+        .route("/api/episodes", get(get_episodes).post(new_episode))
         .route("/api/episodes/{id}/invitations", post(invite))
         .route("/api/episodes/{id}/queue", get(get_queue))
+        .route("/api/session", get(session))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
-        .route("/", get(index))
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .route("/api/login", post(login))
@@ -99,13 +104,48 @@ fn build_router(state: ServerState) -> Router {
         .with_state(state)
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
+        .fallback_service(get_service(frontend_service()))
+}
+
+fn frontend_dir() -> PathBuf {
+    if let Ok(path) = std::env::var("FGL_FRONTEND_DIR") {
+        return PathBuf::from(path);
+    }
+    let release = PathBuf::from("target/dx/fgl-ui/release/web/public");
+    if release.join("index.html").exists() {
+        release
+    } else {
+        PathBuf::from("target/dx/fgl-ui/debug/web/public")
+    }
+}
+
+fn frontend_service() -> ServeDir<ServeFile> {
+    let root = frontend_dir();
+    ServeDir::new(&root).fallback(ServeFile::new(root.join("index.html")))
+}
+
+async fn ensure_frontend_assets() -> anyhow::Result<()> {
+    if frontend_dir().join("index.html").exists() {
+        return Ok(());
+    }
+    info!("frontend bundle missing; building Dioxus Web assets");
+    let status = tokio::process::Command::new("dx")
+        .args(["build", "--web", "-p", "fgl-ui"])
+        .status()
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Dioxus CLI is required to build the frontend: {error}")
+        })?;
+    if !status.success() || !frontend_dir().join("index.html").exists() {
+        anyhow::bail!(
+            "Dioxus frontend build failed; run `dx build --web -p fgl-ui` and inspect the output"
+        )
+    }
+    Ok(())
 }
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
     info!("shutdown requested");
-}
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../../../web/index.html"))
 }
 async fn live() -> axum::Json<serde_json::Value> {
     axum::Json(json!({"status":"ok","service":"fgl-server","version":env!("CARGO_PKG_VERSION")}))
@@ -123,6 +163,13 @@ async fn ready(State(s): State<ServerState>) -> impl IntoResponse {
             axum::Json(json!({"status":"not_ready","error":e.to_string()})),
         ),
     }
+}
+
+async fn session() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        axum::Json(json!({"authenticated": true, "role": "admin"})),
+    )
 }
 
 async fn require_admin(
@@ -245,6 +292,29 @@ async fn new_episode(
         ),
     }
 }
+
+async fn get_episodes(State(s): State<ServerState>) -> impl IntoResponse {
+    let result = sqlx::query_as::<_, (String, i64, String, String, String, String, String)>(
+        "SELECT id,number,title,description,state,created_at,updated_at FROM episodes ORDER BY number DESC",
+    )
+    .fetch_all(&s.app.db)
+    .await;
+    match result {
+        Ok(rows) => {
+            let episodes = rows
+                .into_iter()
+                .map(|(id, number, title, description, state, created_at, updated_at)| {
+                    json!({"id":id,"number":number,"title":title,"description":description,"state":state,"created_at":created_at,"updated_at":updated_at})
+                })
+                .collect::<Vec<_>>();
+            (StatusCode::OK, axum::Json(json!(episodes)))
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to load episodes"})),
+        ),
+    }
+}
 async fn invite(
     Path(id): Path<String>,
     State(s): State<ServerState>,
@@ -254,7 +324,7 @@ async fn invite(
         Ok(code) => (
             StatusCode::CREATED,
             axum::Json(
-                json!({"url":format!("{}/join/{}",s.app.config.public_url,code),"kind":i.kind}),
+                json!({"url":format!("{}/join/{}",s.app.config.public_url,code),"code":code,"kind":i.kind}),
             ),
         ),
         Err(e) => (
