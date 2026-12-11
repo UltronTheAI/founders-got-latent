@@ -2,6 +2,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
+    middleware,
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -44,6 +45,7 @@ struct InviteInput {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "fgl_server=info,tower_http=info".into()),
@@ -51,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .init();
     let config = Arc::new(Config::from_env());
+    config.validate_admin_token()?;
     config.prepare_dirs().await?;
     let db = open_database(&config.database_url).await?;
     let (events, _) = broadcast::channel(256);
@@ -68,18 +71,7 @@ async fn main() -> anyhow::Result<()> {
         _storage: Arc::new(Storage::new(&config.data_dir)),
         app,
     };
-    let router = Router::new()
-        .route("/", get(index))
-        .route("/health/live", get(live))
-        .route("/health/ready", get(ready))
-        .route("/api/login", post(login))
-        .route("/api/episodes", post(new_episode))
-        .route("/api/episodes/{id}/invitations", post(invite))
-        .route("/api/episodes/{id}/queue", get(get_queue).post(add_queue))
-        .route("/api/invitations/{code}/redeem", post(redeem))
-        .with_state(state)
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http());
+    let router = build_router(state);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     info!(%addr, "Founders Got Latent listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -87,6 +79,26 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+fn build_router(state: ServerState) -> Router {
+    let protected = Router::new()
+        .route("/api/episodes", post(new_episode))
+        .route("/api/episodes/{id}/invitations", post(invite))
+        .route("/api/episodes/{id}/queue", get(get_queue))
+        .layer(middleware::from_fn_with_state(state.clone(), require_admin));
+    Router::new()
+        .route("/", get(index))
+        .route("/health/live", get(live))
+        .route("/health/ready", get(ready))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/episodes/{id}/queue", post(add_queue))
+        .route("/api/invitations/{code}/redeem", post(redeem))
+        .merge(protected)
+        .with_state(state)
+        .layer(CorsLayer::new())
+        .layer(TraceLayer::new_for_http())
 }
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
@@ -112,37 +124,107 @@ async fn ready(State(s): State<ServerState>) -> impl IntoResponse {
         ),
     }
 }
-async fn login(State(s): State<ServerState>, Json(input): Json<Login>) -> Response {
-    if s.app.config.admin_token.is_empty() || input.token != s.app.config.admin_token {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(json!({"error":"unauthorized"})),
-        )
-            .into_response();
+
+async fn require_admin(
+    State(s): State<ServerState>,
+    request: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Response {
+    let token = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|cookie| {
+                let (name, value) = cookie.trim().split_once('=')?;
+                (name == "fgl_session").then(|| value.to_owned())
+            })
+        });
+    match token {
+        Some(token)
+            if fgl_core::validate_admin_session(&s.app.db, &token)
+                .await
+                .unwrap_or(false) =>
+        {
+            next.run(request).await
+        }
+        _ => auth_error(StatusCode::UNAUTHORIZED, "authentication required"),
     }
-    let session = fgl_core::new_session();
-    let hash = fgl_core::hash_secret(&session);
-    let _ = sqlx::query(
-        "INSERT INTO sessions (id,token_hash,role,expires_at,created_at) VALUES (?,?,?,?,?)",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(hash)
-    .bind("admin")
-    .bind(fgl_core::expiry(s.app.config.session_ttl_hours))
-    .bind(fgl_core::now())
-    .execute(&s.app.db)
-    .await;
-    let mut headers = HeaderMap::new();
-    headers.insert(
+}
+
+fn auth_error(status: StatusCode, message: &'static str) -> Response {
+    (status, axum::Json(json!({"error": message}))).into_response()
+}
+
+async fn login(
+    State(s): State<ServerState>,
+    request_headers: HeaderMap,
+    Json(input): Json<Login>,
+) -> Response {
+    if !fgl_core::secrets_equal(&input.token, &s.app.config.admin_token) {
+        return auth_error(StatusCode::UNAUTHORIZED, "invalid admin token");
+    }
+    let session = match fgl_core::create_session(&s.app.db, s.app.config.session_ttl_hours).await {
+        Ok(session) => session,
+        Err(_) => {
+            return auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to create session",
+            );
+        }
+    };
+    let mut response_headers = HeaderMap::new();
+    let secure = if request_headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    {
+        "; Secure"
+    } else {
+        ""
+    };
+    response_headers.insert(
         header::SET_COOKIE,
         format!(
-            "fgl_session={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-            s.app.config.session_ttl_hours * 3600
+            "fgl_session={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+            s.app.config.session_ttl_hours * 3600,
+            secure
         )
         .parse()
         .unwrap(),
     );
-    (StatusCode::OK, headers, axum::Json(json!({"role":"admin"}))).into_response()
+    (
+        StatusCode::OK,
+        response_headers,
+        axum::Json(json!({"role":"admin"})),
+    )
+        .into_response()
+}
+
+async fn logout(State(s): State<ServerState>, headers: HeaderMap) -> Response {
+    if let Some(token) = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|cookie| {
+                let (name, value) = cookie.trim().split_once('=')?;
+                (name == "fgl_session").then(|| value.to_owned())
+            })
+        })
+    {
+        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash=?")
+            .bind(fgl_core::hash_secret(&token))
+            .execute(&s.app.db)
+            .await;
+    }
+    let mut response = (StatusCode::OK, axum::Json(json!({"logged_out":true}))).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        "fgl_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            .parse()
+            .unwrap(),
+    );
+    response
 }
 async fn new_episode(
     State(s): State<ServerState>,
@@ -230,5 +312,158 @@ async fn redeem(Path(code): Path<String>, State(s): State<ServerState>) -> impl 
             StatusCode::NOT_FOUND,
             axum::Json(json!({"error":e.to_string()})),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+
+    async fn test_router() -> (Router, sqlx::SqlitePool) {
+        let mut config = Config::from_env();
+        config.admin_token = "correct-horse-battery-staple-0123456789".into();
+        config.data_dir = std::env::temp_dir().join(format!("fgl-auth-{}", uuid::Uuid::new_v4()));
+        config.database_url = "sqlite::memory:".into();
+        let db = open_database(&config.database_url).await.unwrap();
+        let (events, _) = broadcast::channel(16);
+        let app = AppState {
+            config: Arc::new(config),
+            db,
+            cache: moka::future::Cache::builder().max_capacity(32).build(),
+            presence: Arc::new(dashmap::DashMap::new()),
+            events,
+        };
+        let pool = app.db.clone();
+        (
+            build_router(ServerState {
+                _storage: Arc::new(Storage::new(std::env::temp_dir())),
+                app,
+            }),
+            pool,
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_api_rejects_unauthorized_and_accepts_correct_session() {
+        let (router, _db) = test_router().await;
+        let unauthorized = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"number":1,"title":"Nope"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"wrong-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(r#"{"number":1,"title":"Authorized"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn expired_admin_session_is_rejected() {
+        let (router, db) = test_router().await;
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        sqlx::query("UPDATE sessions SET expires_at=?")
+            .bind("2000-01-01T00:00:00Z")
+            .execute(&db)
+            .await
+            .unwrap();
+        let expired = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(r#"{"number":1,"title":"Expired"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
     }
 }

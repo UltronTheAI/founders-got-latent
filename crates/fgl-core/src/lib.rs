@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -55,6 +56,28 @@ impl Config {
             recording_fps: env_parse("FGL_RECORDING_FPS", 30),
             session_ttl_hours: env_parse("FGL_SESSION_TTL", 12),
         }
+    }
+    pub fn validate_admin_token(&self) -> Result<()> {
+        let token = self.admin_token.trim();
+        let insecure = [
+            "replace-with-a-long-random-token",
+            "changeme",
+            "change-me",
+            "default",
+            "secret",
+            "password",
+        ];
+        if token.len() < 32
+            || token != self.admin_token
+            || insecure
+                .iter()
+                .any(|candidate| token.eq_ignore_ascii_case(candidate))
+        {
+            anyhow::bail!(
+                "FGL_ADMIN_TOKEN must be a non-empty random secret of at least 32 characters"
+            )
+        }
+        Ok(())
     }
     pub async fn prepare_dirs(&self) -> Result<()> {
         for name in [
@@ -152,6 +175,9 @@ pub fn hash_secret(value: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+pub fn secrets_equal(left: &str, right: &str) -> bool {
+    left.as_bytes().ct_eq(right.as_bytes()).into()
+}
 pub fn secure_code() -> String {
     rand::rng()
         .sample_iter(&Alphanumeric)
@@ -172,6 +198,34 @@ pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|x| x.with_timezone(&Utc))
+}
+
+pub async fn create_session(db: &SqlitePool, ttl_hours: i64) -> Result<String> {
+    let raw = new_session();
+    sqlx::query(
+        "INSERT INTO sessions (id,token_hash,role,expires_at,created_at) VALUES (?,?,?,?,?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(hash_secret(&raw))
+    .bind("admin")
+    .bind(expiry(ttl_hours))
+    .bind(now())
+    .execute(db)
+    .await
+    .context("create admin session")?;
+    Ok(raw)
+}
+
+pub async fn validate_admin_session(db: &SqlitePool, raw: &str) -> Result<bool> {
+    let row = sqlx::query_as::<_, (String, String)>(
+        "SELECT role,expires_at FROM sessions WHERE token_hash=?",
+    )
+    .bind(hash_secret(raw))
+    .fetch_optional(db)
+    .await?;
+    Ok(row.is_some_and(|(role, expires)| {
+        role == "admin" && parse_time(&expires).is_some_and(|time| time > Utc::now())
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -365,5 +419,16 @@ mod tests {
         let storage = Storage::new(std::env::temp_dir());
         assert!(storage.object_path("recordings", "../secret").is_err());
         assert!(storage.object_path("recordings", "nested\\secret").is_err());
+    }
+
+    #[test]
+    fn admin_token_rejects_placeholder_and_short_values() {
+        let mut config = Config::from_env();
+        config.admin_token = "replace-with-a-long-random-token".into();
+        assert!(config.validate_admin_token().is_err());
+        config.admin_token = "too-short".into();
+        assert!(config.validate_admin_token().is_err());
+        config.admin_token = "correct-horse-battery-staple-0123456789".into();
+        assert!(config.validate_admin_token().is_ok());
     }
 }
