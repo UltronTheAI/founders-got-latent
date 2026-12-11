@@ -31,6 +31,10 @@ pub struct Invitation {
     #[serde(default)]
     pub company: String,
     #[serde(default)]
+    pub project_name: String,
+    #[serde(default)]
+    pub biography: String,
+    #[serde(default)]
     pub revoked: bool,
     #[serde(default)]
     pub uses: i64,
@@ -38,4 +42,8 @@ pub struct Invitation {
     pub url: String,
     #[serde(default)]
     pub code: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub profile_object_key: Option<String>,
 }

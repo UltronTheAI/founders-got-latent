@@ -10,8 +10,10 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum = { workspace = true, features = ["multipart"] }
+chrono.workspace = true
 dashmap.workspace = true
 dotenvy = "0.15.7"
+image.workspace = true
 fgl-core = { path = "../fgl-core" }
 moka.workspace = true
 serde.workspace = true

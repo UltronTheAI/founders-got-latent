@@ -1,3 +1,7 @@
+use aes_gcm::{
+    AeadCore, Aes256Gcm, KeyInit,
+    aead::{Aead, OsRng},
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
@@ -19,6 +23,7 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub public_url: String,
+    pub lan_url: String,
     pub admin_token: String,
     pub data_dir: PathBuf,
     pub database_url: String,
@@ -46,6 +51,8 @@ impl Config {
             port: env_parse("FGL_PORT", 7777),
             public_url: std::env::var("FGL_PUBLIC_URL")
                 .unwrap_or_else(|_| "https://record.bluelizard.sbs".into()),
+            lan_url: std::env::var("FGL_LAN_URL")
+                .unwrap_or_else(|_| "http://localhost:7777".into()),
             admin_token: std::env::var("FGL_ADMIN_TOKEN").unwrap_or_default(),
             data_dir,
             database_url,
@@ -156,15 +163,15 @@ pub async fn open_database(url: &str) -> Result<SqlitePool> {
 async fn migrate(db: &SqlitePool) -> Result<()> {
     for sql in [
         "CREATE TABLE IF NOT EXISTS episodes (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS invitations (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), kind TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, episode_id TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS invitations (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), kind TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE, secret_ciphertext BLOB, expires_at TEXT NOT NULL, max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, project_name TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', profile_object_key TEXT)",
+        "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, episode_id TEXT, participant_id TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS queue_entries (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), name TEXT NOT NULL, startup TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', github TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, position INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(episode_id, position))",
         "CREATE TABLE IF NOT EXISTS episode_events (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS storage_objects (id TEXT PRIMARY KEY, bucket TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, path TEXT NOT NULL, size INTEGER NOT NULL, checksum TEXT NOT NULL, mime TEXT NOT NULL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS processing_jobs (id TEXT PRIMARY KEY, episode_id TEXT, kind TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS host_profiles (id INTEGER PRIMARY KEY CHECK(id=1), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS application_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS participant_profiles (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), invitation_id TEXT REFERENCES invitations(id), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS participant_profiles (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), invitation_id TEXT REFERENCES invitations(id), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_queue_episode_state_position ON queue_entries(episode_id, state, position)",
         "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)",
     ] {
@@ -177,6 +184,13 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
         "ALTER TABLE invitations ADD COLUMN slot_label TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE invitations ADD COLUMN designation TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE invitations ADD COLUMN company TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN secret_ciphertext BLOB",
+        "ALTER TABLE sessions ADD COLUMN participant_id TEXT",
+        "ALTER TABLE participant_profiles ADD COLUMN project_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE participant_profiles ADD COLUMN role TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN project_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN biography TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN profile_object_key TEXT",
     ] {
         let _ = sqlx::query(sql).execute(db).await;
     }
@@ -197,6 +211,47 @@ pub fn secure_code() -> String {
         .take(20)
         .map(char::from)
         .collect()
+}
+
+pub async fn load_invitation_key(data_dir: &Path) -> Result<[u8; 32]> {
+    let path = data_dir.join(".invitation-key");
+    if let Ok(bytes) = tokio::fs::read(&path).await {
+        if bytes.len() == 32 {
+            let mut key = [0_u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+        anyhow::bail!("invitation encryption key has invalid length")
+    }
+    let mut key = [0_u8; 32];
+    rand::rng().fill(&mut key);
+    let temporary = path.with_extension("new");
+    tokio::fs::write(&temporary, key).await?;
+    tokio::fs::rename(temporary, path).await?;
+    Ok(key)
+}
+
+pub fn encrypt_invitation_secret(secret: &str, key: &[u8; 32]) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key).context("initialize invitation encryption")?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let mut encrypted = nonce.to_vec();
+    encrypted.extend(
+        cipher
+            .encrypt(&nonce, secret.as_bytes())
+            .map_err(|_| anyhow::anyhow!("encrypt invitation secret"))?,
+    );
+    Ok(encrypted)
+}
+
+pub fn decrypt_invitation_secret(encrypted: &[u8], key: &[u8; 32]) -> Result<String> {
+    if encrypted.len() < 12 {
+        anyhow::bail!("invalid encrypted invitation secret")
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).context("initialize invitation encryption")?;
+    let plaintext = cipher
+        .decrypt((&encrypted[..12]).into(), &encrypted[12..])
+        .map_err(|_| anyhow::anyhow!("decrypt invitation secret"))?;
+    String::from_utf8(plaintext).context("invitation secret is not valid UTF-8")
 }
 pub fn new_session() -> String {
     Uuid::new_v4().to_string() + &secure_code()
@@ -226,6 +281,30 @@ pub async fn create_session(db: &SqlitePool, ttl_hours: i64) -> Result<String> {
     .execute(db)
     .await
     .context("create admin session")?;
+    Ok(raw)
+}
+
+pub async fn create_participant_session(
+    db: &SqlitePool,
+    role: &str,
+    episode_id: Uuid,
+    participant_id: Uuid,
+    ttl_hours: i64,
+) -> Result<String> {
+    let raw = new_session();
+    sqlx::query(
+        "INSERT INTO sessions (id,token_hash,role,episode_id,participant_id,expires_at,created_at) VALUES (?,?,?,?,?,?,?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(hash_secret(&raw))
+    .bind(role)
+    .bind(episode_id.to_string())
+    .bind(participant_id.to_string())
+    .bind(expiry(ttl_hours))
+    .bind(now())
+    .execute(db)
+    .await
+    .context("create participant session")?;
     Ok(raw)
 }
 
@@ -302,6 +381,7 @@ pub async fn create_episode_with_slots(
     number: i64,
     title: &str,
     description: &str,
+    key: &[u8; 32],
 ) -> Result<(Episode, Vec<(Uuid, String, String)>)> {
     let mut tx = db.begin().await?;
     let id = Uuid::new_v4();
@@ -318,8 +398,8 @@ pub async fn create_episode_with_slots(
                 if kind == "guest" { "Guest" } else { "Founder" },
                 index
             );
-            sqlx::query("INSERT INTO invitations (id,episode_id,kind,code_hash,expires_at,slot_label) VALUES (?,?,?,?,?,?)")
-                .bind(invitation_id.to_string()).bind(id.to_string()).bind(kind).bind(hash_secret(&code)).bind(expiry(168)).bind(&label).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO invitations (id,episode_id,kind,code_hash,secret_ciphertext,expires_at,slot_label) VALUES (?,?,?,?,?,?,?)")
+                .bind(invitation_id.to_string()).bind(id.to_string()).bind(kind).bind(hash_secret(&code)).bind(encrypt_invitation_secret(&code, key)?).bind(expiry(168)).bind(&label).execute(&mut *tx).await?;
             slots.push((invitation_id, kind.to_string(), code));
         }
     }
@@ -457,6 +537,7 @@ pub async fn delete_episode(db: &SqlitePool, episode_id: Uuid) -> Result<()> {
             "invitations" => "DELETE FROM invitations WHERE episode_id=?",
             "queue_entries" => "DELETE FROM queue_entries WHERE episode_id=?",
             "participant_profiles" => "DELETE FROM participant_profiles WHERE episode_id=?",
+            "sessions" => "DELETE FROM sessions WHERE episode_id=?",
             "episode_events" => "DELETE FROM episode_events WHERE episode_id=?",
             _ => "DELETE FROM processing_jobs WHERE episode_id=?",
         };
@@ -477,31 +558,57 @@ pub async fn create_invitation(
     episode_id: Uuid,
     kind: &str,
     ttl_hours: i64,
+    key: &[u8; 32],
 ) -> Result<String> {
+    if !matches!(kind, "guest" | "founder") {
+        anyhow::bail!("invalid invitation role")
+    }
+    let mut tx = db.begin().await?;
     let code = secure_code();
+    let count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM invitations WHERE episode_id=? AND kind=?")
+            .bind(episode_id.to_string())
+            .bind(kind)
+            .fetch_one(&mut *tx)
+            .await?;
+    let label = format!(
+        "{} {}",
+        if kind == "guest" { "Guest" } else { "Founder" },
+        count.0 + 1
+    );
     sqlx::query(
-        "INSERT INTO invitations (id,episode_id,kind,code_hash,expires_at) VALUES (?,?,?,?,?)",
+        "INSERT INTO invitations (id,episode_id,kind,code_hash,secret_ciphertext,expires_at,slot_label) VALUES (?,?,?,?,?,?,?)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(episode_id.to_string())
     .bind(kind)
     .bind(hash_secret(&code))
+    .bind(encrypt_invitation_secret(&code, key)?)
     .bind(expiry(ttl_hours))
-    .execute(db)
+    .bind(label)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(code)
 }
 pub async fn redeem_invitation(db: &SqlitePool, code: &str) -> Result<(Uuid, String)> {
     let hash = hash_secret(code);
-    let row=sqlx::query_as::<_,(String,String,String,i64,i64)>("SELECT episode_id,kind,expires_at,uses,max_uses FROM invitations WHERE code_hash=? AND revoked=0").bind(&hash).fetch_optional(db).await?.context("invalid or expired invitation")?;
+    let mut tx = db.begin().await?;
+    let row=sqlx::query_as::<_,(String,String,String,i64,i64)>("SELECT episode_id,kind,expires_at,uses,max_uses FROM invitations WHERE code_hash=? AND revoked=0").bind(&hash).fetch_optional(&mut *tx).await?.context("invalid or expired invitation")?;
     let (episode, kind, expires, uses, max) = row;
     if uses >= max || parse_time(&expires).is_some_and(|t| t <= Utc::now()) {
         anyhow::bail!("invalid or expired invitation")
     }
-    sqlx::query("UPDATE invitations SET uses=uses+1 WHERE code_hash=? AND uses<max_uses")
-        .bind(hash)
-        .execute(db)
-        .await?;
+    let updated = sqlx::query(
+        "UPDATE invitations SET uses=uses+1 WHERE code_hash=? AND revoked=0 AND uses<max_uses",
+    )
+    .bind(hash)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        anyhow::bail!("invalid or already redeemed invitation")
+    }
+    tx.commit().await?;
     Ok((Uuid::parse_str(&episode)?, kind))
 }
 pub async fn join_queue(
@@ -585,12 +692,35 @@ mod tests {
     async fn invitation_is_single_use() {
         let db = test_db().await;
         let episode = create_episode(&db, 1, "Test", "").await.unwrap();
-        let code = create_invitation(&db, episode.id, "founder", 1)
+        let key = [7_u8; 32];
+        let code = create_invitation(&db, episode.id, "founder", 1, &key)
             .await
             .unwrap();
         assert_eq!(redeem_invitation(&db, &code).await.unwrap().1, "founder");
         assert!(redeem_invitation(&db, &code).await.is_err());
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn invitation_secret_is_encrypted_at_rest() {
+        let db = test_db().await;
+        let key = [11_u8; 32];
+        let episode = create_episode(&db, 1, "Encrypted", "").await.unwrap();
+        let code = create_invitation(&db, episode.id, "founder", 1, &key)
+            .await
+            .unwrap();
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT secret_ciphertext FROM invitations WHERE episode_id=?")
+                .bind(episode.id.to_string())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(
+            !stored
+                .windows(code.len())
+                .any(|window| window == code.as_bytes())
+        );
+        assert_eq!(decrypt_invitation_secret(&stored, &key).unwrap(), code);
     }
 
     #[tokio::test]
@@ -621,7 +751,8 @@ mod tests {
     #[tokio::test]
     async fn episode_creation_creates_two_guest_and_seven_founder_slots() {
         let db = test_db().await;
-        let episode = create_episode_with_slots(&db, 2, "Slots", "")
+        let key = [8_u8; 32];
+        let episode = create_episode_with_slots(&db, 2, "Slots", "", &key)
             .await
             .unwrap();
         assert_eq!(episode.1.len(), 9);

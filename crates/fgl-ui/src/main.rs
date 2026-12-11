@@ -30,6 +30,8 @@ enum Route {
     #[route("/admin/settings")]
     Settings {},
     #[end_layout]
+    #[route("/join")]
+    JoinEntry {},
     #[route("/join/:code")]
     Join { code: String },
     #[route("/ready/:id")]
@@ -401,22 +403,55 @@ fn Invitations() -> Element {
         let id = selected.read().clone();
         async move { fetch_invitations(&id).await }
     });
+    let settings = use_resource(|| async {
+        Request::get("/api/settings")
+            .credentials(web_sys::RequestCredentials::Include)
+            .send()
+            .await
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+    });
     let mut mode = use_signal(|| "public".to_string());
+    use_effect(move || {
+        if let Some(value) = settings
+            .read()
+            .as_ref()
+            .and_then(|value| value.as_ref())
+            .and_then(|value| value["values"]["invitation_url_mode"].as_str())
+        {
+            mode.set(value.to_string());
+        }
+    });
+    let lan_url = settings
+        .read()
+        .as_ref()
+        .and_then(|value| value.as_ref())
+        .and_then(|value| value["lan_url"].as_str())
+        .unwrap_or("http://localhost:7777")
+        .to_string();
     rsx! { Page { title: "Invitations", subtitle: "Guest and founder slots for the selected episode.",
         label { "Episode " select { value: "{selected}", onchange: move |e| { selected.set(e.value()); persist_selected_episode(&e.value()); }, option { value: "", "Select an episode" } if let Some(Ok(items)) = episodes.read().as_ref() { for item in items { option { value: "{item.id}", "Episode {item.number}: {item.title}" } } } } }
-        div { class: "panel form", label { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| mode.set(e.value()), option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } p { class: "muted", "Local links only work on the computer hosting FGL." } }
+        div { class: "panel form", label { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| { let next = e.value(); mode.set(next.clone()); spawn(async move { let _ = Request::put("/api/settings").credentials(web_sys::RequestCredentials::Include).header("content-type", "application/json").body(serde_json::json!({"invitation_url_mode":next}).to_string()).unwrap().send().await; }); }, option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } p { class: "muted", "Local links only work on the computer hosting FGL. Remote participants need a reachable LAN or public address." } }
         if invitations.read().is_none() { p { class: "muted", "Loading invitations…" } }
         if let Some(Err(message)) = invitations.read().as_ref() { p { class: "error", "{message}" } }
-        if let Some(Ok(items)) = invitations.read().as_ref() { if items.is_empty() { p { class: "muted", "No invitations for this episode." } } if !items.is_empty() { section { class: "panel", h2 { "Participant slots ({items.len()})" }, for item in items.iter().cloned() { InvitationEditor { item, mode: mode() } } } } }
+        if let Some(Ok(items)) = invitations.read().as_ref() { if items.is_empty() { p { class: "muted", "No invitations for this episode." } } if !items.is_empty() { section { class: "panel", h2 { "Participant slots ({items.len()})" }, for item in items.iter().cloned() { InvitationEditor { item, mode: mode(), lan_url: lan_url.clone() } } } } }
     } }
 }
 
 #[component]
-fn InvitationEditor(item: Invitation, mode: String) -> Element {
+fn InvitationEditor(item: Invitation, mode: String, lan_url: String) -> Element {
     let mut value = use_signal(|| item.clone());
     let current = value.read().clone();
-    let link = invitation_url(&current.code, &mode);
-    rsx! { div { class: "invitation-row", h3 { "{current.slot_label}" }, p { class: "muted", "{current.kind} · {current.designation} · {current.company}" }, input { placeholder: "Participant name", value: "{current.slot_label}", oninput: move |e| value.write().slot_label = e.value() }, input { placeholder: "Professional designation", value: "{current.designation}", oninput: move |e| value.write().designation = e.value() }, input { placeholder: "Company", value: "{current.company}", oninput: move |e| value.write().company = e.value() }, p { class: "mono", if link.is_empty() { "Invitation secret is only returned when generated; existing hashed secrets cannot be redisplayed." } else { "{link}" } }, button { onclick: move |_| { let item = value.read().clone(); if let Some(id) = item.id.clone() { spawn(async move { let _ = Request::put(&format!("/api/invitations/{id}")).credentials(web_sys::RequestCredentials::Include).header("content-type","application/json").body(serde_json::json!({"name":item.slot_label,"designation":item.designation,"company":item.company}).to_string()).unwrap().send().await; }); } }, "Save participant" }, if !link.is_empty() { button { onclick: move |_| copy_text(link.clone()), "Copy URL" } } } }
+    let link = invitation_url(&current.code, &mode, &lan_url);
+    let invitation_id = current.id.clone().unwrap_or_default();
+    let code = current.code.clone();
+    let picture_action = format!("/api/invitations/{invitation_id}/picture");
+    let save_id = invitation_id.clone();
+    let regenerate_id = invitation_id.clone();
+    let revoke_id = invitation_id.clone();
+    return rsx! { div { class: "invitation-row", h3 { "{current.slot_label}" }, p { class: "muted", "{current.kind} · {current.designation} · {current.company} · uses {current.uses}" }, input { placeholder: "Participant name", value: "{current.slot_label}", oninput: move |e| value.write().slot_label = e.value() }, input { placeholder: "Professional designation", value: "{current.designation}", oninput: move |e| value.write().designation = e.value() }, input { placeholder: "Company or startup", value: "{current.company}", oninput: move |e| value.write().company = e.value() }, input { placeholder: "Project name", value: "{current.project_name}", oninput: move |e| value.write().project_name = e.value() }, textarea { placeholder: "Biography", value: "{current.biography}", oninput: move |e| value.write().biography = e.value() }, p { class: "mono", "{link}" }, div { class: "actions", button { onclick: move |_| copy_text(code.clone()), "Copy code" }, button { onclick: move |_| copy_text(link.clone()), "Copy URL" }, button { onclick: move |_| { let item = value.read().clone(); let id = save_id.clone(); spawn(async move { let _ = Request::put(&format!("/api/invitations/{id}")).credentials(web_sys::RequestCredentials::Include).header("content-type","application/json").body(serde_json::json!({"name":item.slot_label,"designation":item.designation,"company":item.company,"project_name":item.project_name,"biography":item.biography}).to_string()).unwrap().send().await; }); }, "Save participant" }, form { method: "post", action: picture_action, enctype: "multipart/form-data", input { r#type: "file", name: "file", accept: "image/jpeg,image/png,image/webp" }, button { r#type: "submit", "Upload picture" } }, button { onclick: move |_| { let id = regenerate_id.clone(); spawn(async move { let _ = Request::post(&format!("/api/invitations/{id}/regenerate")).credentials(web_sys::RequestCredentials::Include).send().await; }); }, "Regenerate" }, button { onclick: move |_| { let id = revoke_id.clone(); spawn(async move { let _ = Request::post(&format!("/api/invitations/{id}/revoke")).credentials(web_sys::RequestCredentials::Include).send().await; }); }, "Revoke" } } } };
 }
 
 #[component]
@@ -592,8 +627,75 @@ fn Settings() -> Element {
     rsx! { Page { title: "Settings", subtitle: "Host profile and invitation behavior.", section { class: "panel form", h2 { "Host profile" } input { placeholder: "Full name", value: "{full_name}", oninput: move |e| full_name.set(e.value()) } input { placeholder: "Display name", value: "{display_name}", oninput: move |e| display_name.set(e.value()) } input { placeholder: "Designation", value: "{designation}", oninput: move |e| designation.set(e.value()) } input { placeholder: "Company", value: "{company}", oninput: move |e| company.set(e.value()) } textarea { placeholder: "Biography", value: "{biography}", oninput: move |e| biography.set(e.value()) } button { onclick: save, "Save host profile" } h2 { "Profile picture" } form { method: "post", action: "/api/profile/picture", enctype: "multipart/form-data", input { r#type: "file", name: "file", accept: "image/jpeg,image/png,image/webp" } button { r#type: "submit", "Upload profile picture" } } p { class: "muted", "JPEG, PNG or WebP; maximum 5 MB." } h2 { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| mode.set(e.value()), option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } button { onclick: save_mode, "Save URL mode" } if let Some(message)=status(){p{class:"status","{message}"}} } } }
 }
 #[component]
+fn JoinEntry() -> Element {
+    let nav = use_navigator();
+    let mut code = use_signal(String::new);
+    rsx! { Page { title: "Join Founders Got Latent", subtitle: "Enter the invitation code supplied by the host.", section { class: "panel form", label { "Invitation code" } input { class: "mono", placeholder: "Paste code", value: "{code}", oninput: move |event| code.set(event.value()) } button { disabled: code.read().trim().is_empty(), onclick: move |_| { let _ = nav.push(Route::Join { code: code.read().trim().to_owned() }); }, "Continue" } } } }
+}
+#[component]
 fn Join(code: String) -> Element {
-    rsx! { Page { title: "Join episode", subtitle: "Invitation {code}", p { "Confirm your display name and device permissions to continue." } Link { to: Route::Waiting { id: code }, "Continue to waiting room" } } }
+    let nav = use_navigator();
+    let preview = use_resource({
+        let code = code.clone();
+        move || {
+            let code = code.clone();
+            async move { fetch_invitation_preview(&code).await }
+        }
+    });
+    let mut name = use_signal(String::new);
+    let mut startup = use_signal(String::new);
+    let mut project = use_signal(String::new);
+    let mut designation = use_signal(String::new);
+    let mut company = use_signal(String::new);
+    let mut consent = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| false);
+    let submit_code = code.clone();
+    let submit = move |_| {
+        let code = submit_code.clone();
+        let body = serde_json::json!({"name":name.read().trim(),"startup":startup.read().trim(),"project":project.read().trim(),"designation":designation.read().trim(),"company":company.read().trim(),"consent":consent()}).to_string();
+        busy.set(true);
+        error.set(None);
+        spawn(async move {
+            let result = Request::post(&format!("/api/invitations/{code}/redeem"))
+                .credentials(web_sys::RequestCredentials::Include)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap()
+                .send()
+                .await;
+            busy.set(false);
+            match result {
+                Ok(response) if response.ok() => match response.json::<serde_json::Value>().await {
+                    Ok(value) if value["kind"] == "founder" => {
+                        let _ = nav.push(Route::Waiting {
+                            id: value["episode_id"].as_str().unwrap_or_default().to_owned(),
+                        });
+                    }
+                    Ok(value) => {
+                        let _ = nav.push(Route::Room {
+                            id: value["episode_id"].as_str().unwrap_or_default().to_owned(),
+                        });
+                    }
+                    Err(_) => error.set(Some(
+                        "The server returned an invalid participant session".into(),
+                    )),
+                },
+                Ok(response) => error.set(Some(
+                    response
+                        .text()
+                        .await
+                        .unwrap_or_else(|_| "Invitation redemption failed".into()),
+                )),
+                Err(_) => error.set(Some("Unable to reach the server".into())),
+            }
+        });
+    };
+    rsx! { Page { title: "Join episode", subtitle: "Invitation {code}",
+        if preview.read().is_none() { p { class: "muted", "Validating invitation…" } }
+        if let Some(Err(message)) = preview.read().as_ref() { p { class: "error", "{message}" } }
+        if let Some(Ok(value)) = preview.read().as_ref() { section { class: "panel form", h2 { "Episode {value[\"episode_number\"]}: {value[\"episode_title\"]}" }, p { class: "muted", "Assigned role: {value[\"kind\"]}" }, input { placeholder: "Full name", value: "{name}", oninput: move |event| name.set(event.value()) }, input { placeholder: "Startup or company", value: "{startup}", oninput: move |event| startup.set(event.value()) }, input { placeholder: "Project name", value: "{project}", oninput: move |event| project.set(event.value()) }, input { placeholder: "Designation", value: "{designation}", oninput: move |event| designation.set(event.value()) }, input { placeholder: "Company", value: "{company}", oninput: move |event| company.set(event.value()) }, label { input { r#type: "checkbox", checked: "{consent}", onchange: move |event| consent.set(event.checked()) } " I consent to recording and understand the host controls admission." }, button { disabled: busy() || !consent(), onclick: submit, if busy() { "Joining…" } else { "Enter device check" } } if let Some(message)=error(){p{class:"error","{message}"}} } } }
+    }
 }
 #[component]
 fn Ready(id: String) -> Element {
@@ -601,11 +703,12 @@ fn Ready(id: String) -> Element {
 }
 #[component]
 fn Waiting(id: String) -> Element {
-    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", p { "Your queue position and connection status will appear here." } } }
+    let session = use_resource(|| async { fetch_participant_session().await });
+    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){section{class:"panel",h2{"You are in the founder queue"},p{"Participant: {value[\"participant_id\"]}"},p{class:"muted","The host will admit you when ready."}}} } }
 }
 #[component]
 fn Room(id: String) -> Element {
-    rsx! { Page { title: "Participant room", subtitle: "Episode {id}", p { "Camera and microphone readiness will appear here." } } }
+    rsx! { Page { title: "Guest room", subtitle: "Episode {id}", section { class: "panel", h2 { "Guest participant" }, p { "Your invitation is accepted. Device checks and studio admission are next." } } } }
 }
 #[component]
 fn NotFound(route: Vec<String>) -> Element {
@@ -675,6 +778,38 @@ async fn fetch_invitations(id: &str) -> Result<Vec<Invitation>, String> {
         .map_err(|_| "The server returned invalid invitation data".to_string())
 }
 
+async fn fetch_invitation_preview(code: &str) -> Result<serde_json::Value, String> {
+    let response = Request::get(&format!("/api/invitations/{code}/preview"))
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the server".to_string())?;
+    if !response.ok() {
+        return Err(format!(
+            "Invitation validation failed ({})",
+            response.status()
+        ));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "The server returned invalid invitation data".to_string())
+}
+
+async fn fetch_participant_session() -> Result<serde_json::Value, String> {
+    let response = Request::get("/api/participant/session")
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the server".to_string())?;
+    if !response.ok() {
+        return Err("Participant session is missing or expired".into());
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "The server returned invalid participant session data".to_string())
+}
+
 fn selected_episode() -> String {
     web_sys::window()
         .and_then(|window| window.local_storage().ok().flatten())
@@ -690,13 +825,13 @@ fn persist_selected_episode(id: &str) {
     }
 }
 
-fn invitation_url(code: &str, mode: &str) -> String {
+fn invitation_url(code: &str, mode: &str, lan_url: &str) -> String {
     if code.is_empty() {
         return String::new();
     }
     let base = match mode {
         "local" => "http://localhost:7777",
-        "lan" => "http://127.0.0.1:7777",
+        "lan" => lan_url,
         _ => "https://record.bluelizard.sbs",
     };
     format!("{base}/join/{code}")

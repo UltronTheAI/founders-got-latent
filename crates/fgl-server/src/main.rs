@@ -7,14 +7,22 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, get_service, post},
 };
+use chrono::Utc;
 use fgl_core::{
-    AppState, Config, Event, Storage, create_episode_with_slots, create_invitation, delete_episode,
-    join_queue, open_database, queue, redeem_invitation, secure_code, transition_episode,
-    update_episode,
+    AppState, Config, Event, Storage, create_episode_with_slots, create_invitation,
+    decrypt_invitation_secret, delete_episode, hash_secret, join_queue, load_invitation_key, now,
+    open_database, queue, secure_code, transition_episode, update_episode,
 };
+use image::{ImageFormat, imageops::FilterType};
 use serde::Deserialize;
 use serde_json::json;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    io::Cursor,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 use tower_http::{
@@ -28,6 +36,8 @@ use tracing::info;
 struct ServerState {
     app: AppState,
     _storage: Arc<Storage>,
+    invitation_key: Arc<[u8; 32]>,
+    redemption_rate: Arc<dashmap::DashMap<String, Instant>>,
 }
 #[derive(Deserialize)]
 struct Login {
@@ -74,6 +84,18 @@ struct InvitationEdit {
     name: Option<String>,
     designation: Option<String>,
     company: Option<String>,
+    project_name: Option<String>,
+    biography: Option<String>,
+}
+#[derive(Deserialize, Default)]
+struct RedeemInput {
+    name: String,
+    startup: Option<String>,
+    project: Option<String>,
+    designation: Option<String>,
+    company: Option<String>,
+    biography: Option<String>,
+    consent: bool,
 }
 
 #[tokio::main]
@@ -88,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(Config::from_env());
     config.validate_admin_token()?;
     config.prepare_dirs().await?;
+    let invitation_key = Arc::new(load_invitation_key(&config.data_dir).await?);
     ensure_frontend_assets().await?;
     let db = open_database(&config.database_url).await?;
     let (events, _) = broadcast::channel(256);
@@ -103,6 +126,8 @@ async fn main() -> anyhow::Result<()> {
     };
     let state = ServerState {
         _storage: Arc::new(Storage::new(&config.data_dir)),
+        invitation_key,
+        redemption_rate: Arc::new(dashmap::DashMap::new()),
         app,
     };
     let router = build_router(state);
@@ -132,6 +157,20 @@ fn build_router(state: ServerState) -> Router {
             "/api/invitations/{invitation_id}",
             axum::routing::put(update_invitation),
         )
+        .route(
+            "/api/invitations/{invitation_id}/regenerate",
+            post(regenerate_invitation),
+        )
+        .route(
+            "/api/invitations/{invitation_id}/revoke",
+            post(revoke_invitation),
+        )
+        .route(
+            "/api/invitations/{invitation_id}/picture",
+            get(get_invitation_picture)
+                .post(upload_invitation_picture)
+                .delete(delete_invitation_picture),
+        )
         .route("/api/episodes/{id}/queue", get(get_queue))
         .route("/api/session", get(session))
         .route("/api/profile", get(profile).put(update_profile))
@@ -151,7 +190,9 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/episodes/{id}/queue", post(add_queue))
+        .route("/api/invitations/{code}/preview", get(invitation_preview))
         .route("/api/invitations/{code}/redeem", post(redeem))
+        .route("/api/participant/session", get(participant_session))
         .merge(protected)
         .nest_service(
             "/assets",
@@ -530,7 +571,7 @@ async fn settings(State(s): State<ServerState>) -> impl IntoResponse {
         Ok(rows) => (
             StatusCode::OK,
             axum::Json(
-                json!({"values":rows.into_iter().collect::<std::collections::BTreeMap<_,_>>(),"public_url":s.app.config.public_url,"port":s.app.config.port}),
+                json!({"values":rows.into_iter().collect::<std::collections::BTreeMap<_,_>>(),"public_url":s.app.config.public_url,"lan_url":s.app.config.lan_url,"port":s.app.config.port}),
             ),
         ),
         Err(_) => (
@@ -706,6 +747,7 @@ async fn new_episode(
         i.number,
         &i.title,
         i.description.as_deref().unwrap_or(""),
+        &s.invitation_key,
     )
     .await
     {
@@ -727,15 +769,16 @@ async fn get_invitations(
     Path(id): Path<String>,
     State(s): State<ServerState>,
 ) -> impl IntoResponse {
-    let rows = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>("SELECT id,kind,slot_label,designation,company,uses,revoked FROM invitations WHERE episode_id=? ORDER BY kind,slot_label")
+    let rows = sqlx::query_as::<_, (String, String, String, String, String, String, String, Option<Vec<u8>>, i64, i64, String, Option<String>)>("SELECT id,kind,slot_label,designation,company,project_name,biography,secret_ciphertext,uses,revoked,expires_at,profile_object_key FROM invitations WHERE episode_id=? ORDER BY kind,slot_label")
         .bind(id).fetch_all(&s.app.db).await;
     match rows {
-        Ok(rows) => (
-            StatusCode::OK,
-            axum::Json(
-                json!({"items":rows.into_iter().map(|(id,kind,label,designation,company,uses,revoked)| json!({"id":id,"kind":kind,"slot_label":label,"designation":designation,"company":company,"uses":uses,"revoked":revoked != 0})).collect::<Vec<_>>()}),
-            ),
-        ),
+        Ok(rows) => {
+            let items = rows.into_iter().map(|(id, kind, label, designation, company, project, biography, ciphertext, uses, revoked, expires_at, profile_object_key)| {
+                let code = ciphertext.as_deref().and_then(|value| decrypt_invitation_secret(value, &s.invitation_key).ok()).unwrap_or_default();
+                json!({"id":id,"kind":kind,"slot_label":label,"designation":designation,"company":company,"project_name":project,"biography":biography,"uses":uses,"revoked":revoked != 0,"expires_at":expires_at,"profile_object_key":profile_object_key,"code":code})
+            }).collect::<Vec<_>>();
+            (StatusCode::OK, axum::Json(json!({"items":items})))
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({"error":"unable to load invitations"})),
@@ -748,8 +791,8 @@ async fn update_invitation(
     State(s): State<ServerState>,
     Json(input): Json<InvitationEdit>,
 ) -> impl IntoResponse {
-    let result = sqlx::query("UPDATE invitations SET slot_label=COALESCE(?,slot_label),designation=COALESCE(?,designation),company=COALESCE(?,company) WHERE id=?")
-        .bind(input.name).bind(input.designation).bind(input.company).bind(invitation_id).execute(&s.app.db).await;
+    let result = sqlx::query("UPDATE invitations SET slot_label=COALESCE(?,slot_label),designation=COALESCE(?,designation),company=COALESCE(?,company),project_name=COALESCE(?,project_name),biography=COALESCE(?,biography) WHERE id=?")
+        .bind(input.name).bind(input.designation).bind(input.company).bind(input.project_name).bind(input.biography).bind(invitation_id).execute(&s.app.db).await;
     match result {
         Ok(result) if result.rows_affected() == 1 => {
             (StatusCode::OK, axum::Json(json!({"saved":true})))
@@ -763,6 +806,238 @@ async fn update_invitation(
             axum::Json(json!({"error":"unable to update invitation"})),
         ),
     }
+}
+
+async fn regenerate_invitation(
+    Path(invitation_id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    let code = secure_code();
+    let Ok(ciphertext) = fgl_core::encrypt_invitation_secret(&code, &s.invitation_key) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to protect invitation secret"})),
+        );
+    };
+    let result = sqlx::query(
+        "UPDATE invitations SET code_hash=?,secret_ciphertext=?,uses=0,revoked=0 WHERE id=?",
+    )
+    .bind(hash_secret(&code))
+    .bind(ciphertext)
+    .bind(invitation_id)
+    .execute(&s.app.db)
+    .await;
+    match result {
+        Ok(result) if result.rows_affected() == 1 => (
+            StatusCode::OK,
+            axum::Json(
+                json!({"code":code,"url":format!("{}/join/{code}",s.app.config.public_url)}),
+            ),
+        ),
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"invitation not found"})),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to regenerate invitation"})),
+        ),
+    }
+}
+
+async fn revoke_invitation(
+    Path(invitation_id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    match sqlx::query("UPDATE invitations SET revoked=1 WHERE id=?")
+        .bind(invitation_id)
+        .execute(&s.app.db)
+        .await
+    {
+        Ok(result) if result.rows_affected() == 1 => {
+            (StatusCode::OK, axum::Json(json!({"revoked":true})))
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"invitation not found"})),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to revoke invitation"})),
+        ),
+    }
+}
+
+async fn upload_invitation_picture(
+    Path(invitation_id): Path<String>,
+    State(s): State<ServerState>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let Some(field) = multipart.next_field().await.ok().flatten() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"profile image is required"})),
+        )
+            .into_response();
+    };
+    let bytes = match field.bytes().await {
+        Ok(bytes) if bytes.len() <= 5 * 1024 * 1024 => bytes,
+        Ok(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({"error":"profile images are limited to 5 MB"})),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error":"unable to read profile image"})),
+            )
+                .into_response();
+        }
+    };
+    match image::guess_format(&bytes) {
+        Ok(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) => {}
+        _ => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(json!({"error":"only valid JPEG, PNG and WebP images are accepted"})),
+            )
+                .into_response();
+        }
+    };
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(image) => image,
+        Err(_) => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(json!({"error":"image could not be decoded"})),
+            )
+                .into_response();
+        }
+    };
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || u64::from(width) * u64::from(height) > 16_000_000
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(json!({"error":"image dimensions are too large"})),
+        )
+            .into_response();
+    }
+    let normalized = decoded.resize_to_fill(512, 512, FilterType::Lanczos3);
+    let mut output = Cursor::new(Vec::new());
+    if normalized.write_to(&mut output, ImageFormat::Png).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to normalize profile image"})),
+        )
+            .into_response();
+    }
+    let key = format!("profiles/participant-{}.png", secure_code());
+    if s._storage
+        .put("thumbnails", &key, output.get_ref())
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to store profile image"})),
+        )
+            .into_response();
+    }
+    let old = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT profile_object_key FROM invitations WHERE id=?",
+    )
+    .bind(&invitation_id)
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let result = sqlx::query("UPDATE invitations SET profile_object_key=? WHERE id=?")
+        .bind(&key)
+        .bind(&invitation_id)
+        .execute(&s.app.db)
+        .await;
+    if result.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to persist profile image"})),
+        )
+            .into_response();
+    }
+    if let Some(old) = old.filter(|old| old != &key)
+        && let Ok(path) = s._storage.object_path("thumbnails", &old)
+    {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({"saved":true,"profile_object_key":key})),
+    )
+        .into_response()
+}
+
+async fn get_invitation_picture(
+    Path(invitation_id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT profile_object_key FROM invitations WHERE id=?",
+    )
+    .bind(invitation_id)
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let Some(key) = key else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(path) = s._storage.object_path("thumbnails", &key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn delete_invitation_picture(
+    Path(invitation_id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT profile_object_key FROM invitations WHERE id=?",
+    )
+    .bind(&invitation_id)
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let result = sqlx::query("UPDATE invitations SET profile_object_key=NULL WHERE id=?")
+        .bind(invitation_id)
+        .execute(&s.app.db)
+        .await;
+    if result.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to remove profile image"})),
+        );
+    }
+    if let Some(key) = key
+        && let Ok(path) = s._storage.object_path("thumbnails", &key)
+    {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    (StatusCode::OK, axum::Json(json!({"deleted":true})))
 }
 
 async fn get_episodes(State(s): State<ServerState>) -> impl IntoResponse {
@@ -953,7 +1228,34 @@ async fn invite(
     State(s): State<ServerState>,
     Json(i): Json<InviteInput>,
 ) -> impl IntoResponse {
-    match create_invitation(&s.app.db, id.parse().unwrap_or_default(), &i.kind, 24).await {
+    let Ok(episode_id) = id.parse::<uuid::Uuid>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invalid episode ID"})),
+        );
+    };
+    let kind = i.kind.to_ascii_lowercase();
+    if !matches!(kind.as_str(), "guest" | "founder") {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"invitation kind must be guest or founder"})),
+        );
+    }
+    if kind == "guest" {
+        let count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM invitations WHERE episode_id=? AND kind='guest'")
+                .bind(episode_id.to_string())
+                .fetch_one(&s.app.db)
+                .await
+                .unwrap_or((2,));
+        if count.0 >= 2 {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({"error":"the episode already has two guest slots"})),
+            );
+        }
+    }
+    match create_invitation(&s.app.db, episode_id, &kind, 24, &s.invitation_key).await {
         Ok(code) => (
             StatusCode::CREATED,
             axum::Json(
@@ -1005,17 +1307,216 @@ async fn add_queue(
         ),
     }
 }
-async fn redeem(Path(code): Path<String>, State(s): State<ServerState>) -> impl IntoResponse {
-    match redeem_invitation(&s.app.db, &code).await {
-        Ok((episode, kind)) => (
-            StatusCode::OK,
-            axum::Json(json!({"episode_id":episode,"kind":kind})),
-        ),
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            axum::Json(json!({"error":e.to_string()})),
-        ),
+async fn invitation_preview(
+    Path(code): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    let hash = hash_secret(&code);
+    match sqlx::query_as::<_, (String, String, String, String, String, String, String, i64, i64)>("SELECT i.episode_id,i.kind,i.slot_label,i.designation,i.company,i.project_name,i.biography,i.uses,i.revoked FROM invitations i WHERE i.code_hash=?")
+        .bind(hash).fetch_optional(&s.app.db).await
+    {
+        Ok(Some((episode_id, kind, slot_label, designation, company, project_name, biography, uses, revoked))) => {
+            let episode = sqlx::query_as::<_, (i64, String, String)>("SELECT number,title,state FROM episodes WHERE id=?").bind(&episode_id).fetch_optional(&s.app.db).await.ok().flatten();
+            if revoked != 0 || uses > 0 { return (StatusCode::GONE, axum::Json(json!({"error":"invitation is revoked or already redeemed"}))); }
+            let Some((number,title,state)) = episode else { return (StatusCode::NOT_FOUND, axum::Json(json!({"error":"episode not found"}))); };
+            (StatusCode::OK, axum::Json(json!({"episode_id":episode_id,"episode_number":number,"episode_title":title,"episode_state":state,"kind":kind,"slot_label":slot_label,"designation":designation,"company":company,"project_name":project_name,"biography":biography})))
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, axum::Json(json!({"error":"invalid invitation code"}))),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to validate invitation"}))),
     }
+}
+
+async fn redeem(
+    Path(code): Path<String>,
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<RedeemInput>,
+) -> impl IntoResponse {
+    if !input.consent || input.name.trim().is_empty() || input.name.trim().len() > 160 {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"display name and recording consent are required"})),
+        )
+            .into_response();
+    }
+    let client = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("local")
+        .split(',')
+        .next()
+        .unwrap_or("local")
+        .trim()
+        .to_owned();
+    let rate_key = format!("{client}:{}", hash_secret(&code));
+    if let Some(last) = s.redemption_rate.get(&rate_key)
+        && last.elapsed() < Duration::from_secs(1)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({"error":"please wait before trying this invitation again"})),
+        )
+            .into_response();
+    }
+    s.redemption_rate.insert(rate_key, Instant::now());
+    let hash = hash_secret(&code);
+    let mut tx = match s.app.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":"unable to start invitation redemption"})),
+            )
+                .into_response();
+        }
+    };
+    let row = sqlx::query_as::<_, (String, String, String, i64, i64, i64, String)>("SELECT id,episode_id,kind,uses,max_uses,revoked,expires_at FROM invitations WHERE code_hash=?")
+        .bind(&hash).fetch_optional(&mut *tx).await;
+    let Some((invitation_id, episode_id, kind, uses, max_uses, revoked, expires_at)) = (match row {
+        Ok(row) => row,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":"unable to validate invitation"})),
+            )
+                .into_response();
+        }
+    }) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"invalid invitation code"})),
+        )
+            .into_response();
+    };
+    if revoked != 0
+        || uses >= max_uses
+        || fgl_core::parse_time(&expires_at).is_none_or(|value| value <= Utc::now())
+    {
+        return (
+            StatusCode::GONE,
+            axum::Json(json!({"error":"invitation is expired, revoked or already redeemed"})),
+        )
+            .into_response();
+    }
+    if episode_id.parse::<uuid::Uuid>().is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"invitation episode is invalid"})),
+        )
+            .into_response();
+    }
+    if kind == "founder" {
+        let count: (i64,) = match sqlx::query_as("SELECT COUNT(*) FROM queue_entries WHERE episode_id=? AND state IN ('WAITING','INVITED','READY')").bind(&episode_id).fetch_one(&mut *tx).await { Ok(count) => count, Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to check waiting-room capacity"}))).into_response() };
+        if count.0 >= s.app.config.max_waiting_founders {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(json!({"error":"waiting room is full"})),
+            )
+                .into_response();
+        }
+    }
+    let participant_id = uuid::Uuid::new_v4();
+    let timestamp = now();
+    if sqlx::query("INSERT INTO participant_profiles (id,episode_id,invitation_id,full_name,display_name,designation,company,project_name,biography,role,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(participant_id.to_string()).bind(&episode_id).bind(&invitation_id).bind(input.name.trim()).bind(input.name.trim()).bind(input.designation.unwrap_or_default()).bind(input.company.unwrap_or_default()).bind(input.project.clone().unwrap_or_default()).bind(input.biography.unwrap_or_default()).bind(&kind).bind(&timestamp).execute(&mut *tx).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to create participant profile"}))).into_response();
+    }
+    if kind == "founder" {
+        let position: (i64,) = match sqlx::query_as(
+            "SELECT COALESCE(MAX(position),-1)+1 FROM queue_entries WHERE episode_id=?",
+        )
+        .bind(&episode_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(position) => position,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error":"unable to allocate queue position"})),
+                )
+                    .into_response();
+            }
+        };
+        if sqlx::query("INSERT INTO queue_entries (id,episode_id,name,startup,project,state,position,created_at,updated_at) VALUES (?,?,?,?,?,'WAITING',?,?,?)")
+            .bind(participant_id.to_string()).bind(&episode_id).bind(input.name.trim()).bind(input.startup.unwrap_or_default()).bind(input.project.unwrap_or_default()).bind(position.0).bind(&timestamp).bind(&timestamp).execute(&mut *tx).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to join waiting room"}))).into_response();
+        }
+    }
+    let session = fgl_core::new_session();
+    if sqlx::query("INSERT INTO sessions (id,token_hash,role,episode_id,participant_id,expires_at,created_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(fgl_core::hash_secret(&session)).bind(&kind).bind(&episode_id).bind(participant_id.to_string()).bind(fgl_core::expiry(s.app.config.session_ttl_hours)).bind(&timestamp).execute(&mut *tx).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to create participant session"}))).into_response();
+    }
+    let updated = sqlx::query(
+        "UPDATE invitations SET uses=uses+1 WHERE code_hash=? AND revoked=0 AND uses<max_uses",
+    )
+    .bind(&hash)
+    .execute(&mut *tx)
+    .await;
+    if updated.is_err()
+        || updated
+            .as_ref()
+            .is_ok_and(|result| result.rows_affected() != 1)
+    {
+        return (
+            StatusCode::GONE,
+            axum::Json(json!({"error":"invitation was redeemed by another participant"})),
+        )
+            .into_response();
+    }
+    if tx.commit().await.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to commit invitation redemption"})),
+        )
+            .into_response();
+    }
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"));
+    let cookie = format!(
+        "fgl_participant={session}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
+        s.app.config.session_ttl_hours * 3600,
+        if secure { "; Secure" } else { "" }
+    );
+    let mut response = (
+        StatusCode::OK,
+        axum::Json(json!({"episode_id":episode_id,"kind":kind,"participant_id":participant_id})),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, cookie.parse().unwrap());
+    response
+}
+
+async fn participant_session(
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = cookie_value(&headers, "fgl_participant") else {
+        return auth_error(StatusCode::UNAUTHORIZED, "participant session required");
+    };
+    match sqlx::query_as::<_, (String, String, String, String)>("SELECT role,episode_id,participant_id,expires_at FROM sessions WHERE token_hash=?")
+        .bind(fgl_core::hash_secret(&token)).fetch_optional(&s.app.db).await
+    {
+        Ok(Some((role, episode_id, participant_id, expires_at))) if fgl_core::parse_time(&expires_at).is_some_and(|value| value > Utc::now()) => (StatusCode::OK, axum::Json(json!({"authenticated":true,"role":role,"episode_id":episode_id,"participant_id":participant_id}))).into_response(),
+        _ => auth_error(StatusCode::UNAUTHORIZED, "participant session expired"),
+    }
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|cookie| {
+                let (key, value) = cookie.trim().split_once('=')?;
+                (key == name).then(|| value.to_owned())
+            })
+        })
 }
 
 #[cfg(test)]
@@ -1045,6 +1546,8 @@ mod tests {
         (
             build_router(ServerState {
                 _storage: Arc::new(Storage::new(std::env::temp_dir())),
+                invitation_key: Arc::new([9_u8; 32]),
+                redemption_rate: Arc::new(dashmap::DashMap::new()),
                 app,
             }),
             pool,
@@ -1289,5 +1792,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count.0, 0);
+    }
+
+    #[tokio::test]
+    async fn invitation_preview_redemption_and_duplicate_rejection_work() {
+        let (router, _db) = test_router().await;
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let admin_cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &admin_cookie)
+                    .body(Body::from(r#"{"number":7,"title":"Invitations"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(created.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let invitation = json["invitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "founder")
+            .unwrap();
+        let code = invitation["code"].as_str().unwrap();
+        let preview = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/invitations/{code}/preview"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let redeemed = router.clone().oneshot(Request::builder().method("POST").uri(format!("/api/invitations/{code}/redeem")).header(header::CONTENT_TYPE, "application/json").header("x-forwarded-for", "10.0.0.1").body(Body::from(r#"{"name":"Founder One","startup":"Acme","project":"Demo","consent":true}"#)).unwrap()).await.unwrap();
+        assert_eq!(redeemed.status(), StatusCode::OK);
+        assert!(redeemed.headers().get(header::SET_COOKIE).is_some());
+        let duplicate = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/invitations/{code}/redeem"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "10.0.0.2")
+                    .body(Body::from(r#"{"name":"Founder Two","consent":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::GONE);
     }
 }

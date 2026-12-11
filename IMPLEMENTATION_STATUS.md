@@ -25,10 +25,13 @@ This file records verified implementation state. It must be updated as features 
 - Loading, empty and error states for the implemented episode/invitation views.
 - Browser smoke test covering login, existing episode visibility, episode creation, details, nine invitation slots, participant edit persistence, refresh, status persistence, studio navigation, logout protection and server-restart persistence.
 - Episode lifecycle integration test covering authenticated create/list/edit/state/delete, nine slot creation and durable deletion.
+- Phase 3 invitation management: encrypted invitation-secret redisplay, transactional single-use redemption, revocation, regeneration, expiration checks, rate limiting and participant session cookies.
+- Phase 3 participant profiles: designation, company, project, biography and normalized 512px PNG profile-image uploads with JPEG/PNG/WebP decoding, 5 MB byte limit, dimension/pixel limits and safe object storage.
+- Phase 3 browser validation in separate sessions: direct founder URL reached the waiting room; manual guest code entry reached the guest room; invalid code produced an error; Local URL mode updated links without changing codes; a real PNG upload returned a persisted normalized object key.
 
 ## Last verified tests and builds
 
-- `cargo test --locked --workspace`: 9 tests passed (6 core, 3 server).
+- `cargo test --locked --workspace`: 11 tests passed (7 core, 4 server).
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
 - `cargo build --locked --release --workspace`: passed.
 - `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed.
@@ -38,13 +41,12 @@ This file records verified implementation state. It must be updated as features 
 - Browser direct-navigation sweep verified `/`, `/login`, `/join/:code`, `/ready/:id`, `/waiting/:id`, `/room/:id`; protected `/admin/episodes` redirected to `/login` without a session.
 - `cargo check-all`: passed.
 - `cargo xtask validate-frontend`: passed.
-- `cargo xtask frontend`: passed using the installed Dioxus CLI.
+- `cargo xtask frontend`: currently blocked in this environment because the installed Dioxus CLI 0.7.11 detects the published workspace Dioxus 0.7.10 mismatch and its automatic `wasm-bindgen-cli` bootstrap cannot download the GitHub artifact. The previously validated bundle remains in `target/dx/fgl-ui/debug/web/public`; no stale bundle was accepted by the xtask during the failed rebuild.
 
 ## Pending features
 
-- Persistent encrypted invitation-secret redisplay and complete copy-link workflow after restart.
-- Profile-picture decode/re-encode, dimension and decoded-pixel limits; the current endpoint validates MIME signatures and a 5 MB byte limit but stores the validated source bytes.
-- Full guest/founder onboarding and secure participant sessions.
+- Participant profile image display inside participant rooms and final broadcast overlays.
+- Full camera/microphone device checks and browser media onboarding; participant session creation, cookie persistence and `/api/participant/session` reconnection validation are implemented.
 - Actual Socket.IO room synchronization and WebRTC media negotiation.
 - Independent browser recording ingestion, recovery and playback library.
 - Audio enhancement, Whisper transcription, Hinglish captions, censorship review, segmentation, editing and final rendering.
@@ -52,7 +54,7 @@ This file records verified implementation state. It must be updated as features 
 
 ## Known blockers
 
-- The installed Dioxus CLI is 0.7.11 while the published workspace Dioxus dependencies are 0.7.10; the CLI reports this compatibility mismatch, but the build completed successfully after the required wasm-bindgen tool was already available.
+- The installed Dioxus CLI is 0.7.11 while the latest published compatible workspace Dioxus dependencies available to Cargo are 0.7.10. An attempted 0.7.11 dependency alignment was rejected because that version is not published. The CLI's current rebuild also cannot bootstrap wasm-bindgen-cli because GitHub download access is unavailable in this environment.
 - WebRTC remote-network validation requires reachable STUN/TURN infrastructure and browser media permissions.
 - FFmpeg, local AI models and NVIDIA encoder availability must be validated on the deployment host before media claims are made.
 - The browser build was validated with the installed CLI, but its development bundle still emits the Dioxus rebuild toast and browser-console noise; a production `dx build --release` bundle should be selected once the CLI/framework versions are intentionally aligned.
