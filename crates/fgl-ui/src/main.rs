@@ -4,9 +4,14 @@ use dioxus::prelude::*;
 use dioxus_router::{Link, Outlet, Routable, Router, use_navigator};
 use fgl_ui::{Episode, Invitation};
 use gloo_net::http::Request;
+use media::{DeviceOption, MediaController};
+use std::{cell::Cell, rc::Rc};
+
+mod media;
 
 const STYLE: Asset = asset!("/assets/app.css");
 const FAVICON: Asset = asset!("/assets/favicon.svg");
+const MEDIA_CSS: &str = ".device-check{max-width:900px;display:grid;gap:14px}.device-preview{display:block;width:100%;max-height:480px;aspect-ratio:16/9;object-fit:cover;border:1px solid #3f3f46;border-radius:6px;background:#09090B;transform:scaleX(-1)}.device-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.device-grid label{display:grid;gap:6px;color:#d4d4d8}.device-grid select{background:#09090B;border:1px solid #303038;border-radius:5px;color:#fff;padding:10px;width:100%}.meter-row{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px}.meter{height:10px;background:#27272a;border-radius:999px;overflow:hidden}.meter-fill{height:100%;min-width:2px;background:#22C55E;transition:width .15s ease}.actions{display:flex;flex-wrap:wrap;gap:8px}.button{display:inline-block;background:#F97316;border-radius:5px;color:#111827;font-weight:700;padding:10px 14px;text-decoration:none;text-align:center}@media(max-width:800px){.device-grid{grid-template-columns:1fr}}";
 
 #[derive(Clone, Routable, Debug, PartialEq)]
 enum Route {
@@ -50,7 +55,13 @@ fn main() {
 
 #[component]
 fn App() -> Element {
-    rsx! { document::Title { "Founders Got Latent" } document::Link { rel: "icon", href: FAVICON } document::Link { rel: "stylesheet", href: STYLE } Router::<Route> {} }
+    rsx! {
+        document::Title { "Founders Got Latent" }
+        document::Link { rel: "icon", href: FAVICON }
+        document::Link { rel: "stylesheet", href: STYLE }
+        document::Style { "{MEDIA_CSS}" }
+        Router::<Route> {}
+    }
 }
 
 #[component]
@@ -560,7 +571,7 @@ fn EpisodeEditor(item: Episode) -> Element {
 
 #[component]
 fn Studio(id: String) -> Element {
-    rsx! { Page { title: "Studio", subtitle: "Episode {id}", div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
+    rsx! { Page { title: "Studio", subtitle: "Episode {id}", DeviceCheck { role: "host", episode_id: id.clone() }, div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
 }
 #[component]
 fn Recordings() -> Element {
@@ -668,12 +679,12 @@ fn Join(code: String) -> Element {
             match result {
                 Ok(response) if response.ok() => match response.json::<serde_json::Value>().await {
                     Ok(value) if value["kind"] == "founder" => {
-                        let _ = nav.push(Route::Waiting {
+                        let _ = nav.push(Route::Ready {
                             id: value["episode_id"].as_str().unwrap_or_default().to_owned(),
                         });
                     }
                     Ok(value) => {
-                        let _ = nav.push(Route::Room {
+                        let _ = nav.push(Route::Ready {
                             id: value["episode_id"].as_str().unwrap_or_default().to_owned(),
                         });
                     }
@@ -699,7 +710,225 @@ fn Join(code: String) -> Element {
 }
 #[component]
 fn Ready(id: String) -> Element {
-    rsx! { Page { title: "You're up next", subtitle: "Episode {id}", button { "Enter the show" } } }
+    let session = use_resource(|| async { fetch_participant_session().await });
+    rsx! {
+        Page { title: "Device check", subtitle: "Episode {id}",
+            if session.read().is_none() { p { class: "muted", "Loading participant session…" } }
+            if let Some(Err(message)) = session.read().as_ref() { p { class: "error", "{message}" } }
+            if let Some(Ok(value)) = session.read().as_ref() {
+                DeviceCheck { role: value["role"].as_str().unwrap_or("participant").to_owned(), episode_id: id.clone() }
+            }
+        }
+    }
+}
+
+#[component]
+fn DeviceCheck(role: String, episode_id: String) -> Element {
+    let controller = use_hook(MediaController::default);
+    let mut devices = use_signal(Vec::<DeviceOption>::new);
+    let mut cameras = use_signal(Vec::<DeviceOption>::new);
+    let mut microphones = use_signal(Vec::<DeviceOption>::new);
+    let mut speakers = use_signal(Vec::<DeviceOption>::new);
+    let mut selected_camera = use_signal(|| media_pref("fgl_camera_device").unwrap_or_default());
+    let mut selected_microphone =
+        use_signal(|| media_pref("fgl_microphone_device").unwrap_or_default());
+    let mut selected_speaker = use_signal(|| media_pref("fgl_speaker_device").unwrap_or_default());
+    let mut resolution =
+        use_signal(|| media_pref("fgl_camera_resolution").unwrap_or_else(|| "1920x1080".into()));
+    let mut camera_enabled = use_signal(|| true);
+    let mut microphone_enabled = use_signal(|| true);
+    let level = use_signal(|| 0.0_f32);
+    let mut busy = use_signal(|| false);
+    let mut speaker_busy = use_signal(|| false);
+    let mut started = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let alive = use_hook(|| Rc::new(Cell::new(true)));
+
+    use_drop({
+        let controller = controller.clone();
+        let alive = alive.clone();
+        move || {
+            alive.set(false);
+            controller.stop();
+        }
+    });
+    use_effect({
+        let controller = controller.clone();
+        let alive = alive.clone();
+        move || {
+            let loop_alive = alive.clone();
+            let loop_controller = controller.clone();
+            let mut loop_level = level;
+            spawn(async move {
+                while loop_alive.get() {
+                    loop_level.set(loop_controller.microphone_level());
+                    gloo_timers::future::TimeoutFuture::new(150).await;
+                }
+            });
+        }
+    });
+
+    let refresh_devices = {
+        move || {
+            spawn(async move {
+                if let Ok(list) = MediaController::enumerate_devices().await {
+                    cameras.set(
+                        list.iter()
+                            .filter(|item| item.kind == "videoinput")
+                            .cloned()
+                            .collect(),
+                    );
+                    microphones.set(
+                        list.iter()
+                            .filter(|item| item.kind == "audioinput")
+                            .cloned()
+                            .collect(),
+                    );
+                    speakers.set(
+                        list.iter()
+                            .filter(|item| item.kind == "audiooutput")
+                            .cloned()
+                            .collect(),
+                    );
+                    devices.set(list);
+                }
+            });
+        }
+    };
+    use_effect(refresh_devices);
+
+    let start_media = {
+        let controller = controller.clone();
+        move |_| {
+            let controller = controller.clone();
+            let camera = selected_camera.read().clone();
+            let microphone = selected_microphone.read().clone();
+            let selected_resolution = resolution.read().clone();
+            let (width, height) = selected_resolution
+                .split_once('x')
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                .unwrap_or((1280, 720));
+            busy.set(true);
+            error.set(None);
+            spawn(async move {
+                let camera_device = (!camera.is_empty()).then_some(camera.as_str());
+                let microphone_device = (!microphone.is_empty()).then_some(microphone.as_str());
+                match controller
+                    .start(camera_device, microphone_device, width, height)
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = controller.attach_preview("fgl-device-preview");
+                        started.set(true);
+                        if let Ok(list) = MediaController::enumerate_devices().await {
+                            cameras.set(
+                                list.iter()
+                                    .filter(|item| item.kind == "videoinput")
+                                    .cloned()
+                                    .collect(),
+                            );
+                            microphones.set(
+                                list.iter()
+                                    .filter(|item| item.kind == "audioinput")
+                                    .cloned()
+                                    .collect(),
+                            );
+                            speakers.set(
+                                list.iter()
+                                    .filter(|item| item.kind == "audiooutput")
+                                    .cloned()
+                                    .collect(),
+                            );
+                            devices.set(list);
+                        }
+                    }
+                    Err(message) => error.set(Some(message.to_string())),
+                }
+                busy.set(false);
+            });
+        }
+    };
+    let toggle_camera = {
+        let controller = controller.clone();
+        move |_| camera_enabled.set(controller.set_camera_enabled(!camera_enabled()))
+    };
+    let toggle_microphone = {
+        let controller = controller.clone();
+        move |_| microphone_enabled.set(controller.set_microphone_enabled(!microphone_enabled()))
+    };
+    let test_speaker = {
+        let speaker_controller = controller.clone();
+        move |_| {
+            let controller = speaker_controller.clone();
+            speaker_busy.set(true);
+            spawn(async move {
+                if let Err(message) = controller.speaker_test().await {
+                    error.set(Some(message.to_string()));
+                }
+                speaker_busy.set(false);
+            });
+        }
+    };
+    let select_camera = move |event: Event<FormData>| {
+        let value = event.value();
+        selected_camera.set(value.clone());
+        persist_media_pref("fgl_camera_device", &value);
+    };
+    let select_microphone = move |event: Event<FormData>| {
+        let value = event.value();
+        selected_microphone.set(value.clone());
+        persist_media_pref("fgl_microphone_device", &value);
+    };
+    let select_resolution = move |event: Event<FormData>| {
+        let value = event.value();
+        resolution.set(value.clone());
+        persist_media_pref("fgl_camera_resolution", &value);
+    };
+    let speaker_controller = controller.clone();
+    let select_speaker = move |event: Event<FormData>| {
+        let value = event.value();
+        selected_speaker.set(value.clone());
+        persist_media_pref("fgl_speaker_device", &value);
+        let controller = speaker_controller.clone();
+        spawn(async move {
+            if !value.is_empty()
+                && let Err(message) = controller.set_speaker(&value).await
+            {
+                error.set(Some(message.to_string()));
+            }
+        });
+    };
+    let level_percent = (level() * 100.0).round();
+    rsx! {
+        section { class: "panel device-check",
+            p { class: "eyebrow", "{role} / PRE-JOIN" }
+            p { class: "muted", "Allow camera and microphone access only when you are ready. This screen releases all tracks when you leave." }
+            video { id: "fgl-device-preview", class: "device-preview", autoplay: true, muted: true, playsinline: true }
+            if !started() { p { class: "muted", "Camera and microphone are not active yet." } }
+            div { class: "device-grid",
+                label { "Camera" select { value: "{selected_camera}", onchange: select_camera, option { value: "", "Default camera" } for device in cameras.read().iter() { option { value: "{device.id}", "{device.label}" } } } }
+                label { "Microphone" select { value: "{selected_microphone}", onchange: select_microphone, option { value: "", "Default microphone" } for device in microphones.read().iter() { option { value: "{device.id}", "{device.label}" } } } }
+                label { "Resolution" select { value: "{resolution}", onchange: select_resolution, option { value: "1920x1080", "1080p" } option { value: "1280x720", "720p fallback" } option { value: "640x360", "360p fallback" } } }
+                label { "Speaker" select { value: "{selected_speaker}", onchange: select_speaker, option { value: "", "System default" } for device in speakers.read().iter() { option { value: "{device.id}", "{device.label}" } } } }
+            }
+            div { class: "meter-row", span { "Microphone level" }, div { class: "meter", div { class: "meter-fill", style: "width: {level_percent}%" } }, span { class: "mono", "{level_percent}%" } }
+            div { class: "actions",
+                button { disabled: busy(), onclick: start_media, if busy() { "Requesting devices…" } else if started() { "Restart capture" } else { "Enable camera and microphone" } }
+                button { disabled: !started(), onclick: toggle_camera, if camera_enabled() { "Turn camera off" } else { "Turn camera on" } }
+                button { disabled: !started(), onclick: toggle_microphone, if microphone_enabled() { "Mute microphone" } else { "Unmute microphone" } }
+                button { disabled: !started() || speaker_busy(), onclick: test_speaker, if speaker_busy() { "Playing test…" } else { "Test speaker" } }
+                button { disabled: !started(), onclick: move |_| { let _ = controller.attach_preview("fgl-device-preview"); }, "Reconnect preview" }
+            }
+            p { class: "muted", "Detected devices: {devices.read().len()}. On an insecure LAN origin, browsers may block camera and microphone access; use localhost or HTTPS." }
+            if let Some(message) = error() { p { class: "error", "{message}" } }
+            if started() { p { class: "status", "Recording consent confirmed. Your selected devices are ready for admission." } }
+            if started() {
+                Link { to: if role == "founder" { Route::Waiting { id: episode_id.clone() } } else { Route::Room { id: episode_id.clone() } }, class: "button", "Continue" }
+            } else {
+                button { disabled: true, "Enable devices to continue" }
+            }
+        }
+    }
 }
 #[component]
 fn Waiting(id: String) -> Element {
@@ -822,6 +1051,20 @@ fn persist_selected_episode(id: &str) {
         web_sys::window().and_then(|window| window.local_storage().ok().flatten())
     {
         let _ = storage.set_item("fgl_selected_episode", id);
+    }
+}
+
+fn media_pref(key: &str) -> Option<String> {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(key).ok().flatten())
+}
+
+fn persist_media_pref(key: &str, value: &str) {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    {
+        let _ = storage.set_item(key, value);
     }
 }
 

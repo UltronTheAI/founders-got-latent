@@ -10,9 +10,18 @@ crate-type = ["rlib"]
 dioxus = { version = "0.7.10", features = ["web"] }
 dioxus-router = "0.7.10"
 gloo-net = { version = "0.6.0", features = ["http", "json"] }
+js-sys = "0.3.82"
 serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen = "0.2.105"
 wasm-bindgen-futures = "0.4.55"
-web-sys = { version = "0.3.82", features = ["Window", "Navigator", "Clipboard", "RequestCredentials", "Storage"] }
+web-sys = { version = "0.3.82", features = [
+    "Window", "Navigator", "Clipboard", "RequestCredentials", "Storage",
+    "Document", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement",
+    "MediaDevices", "MediaDeviceInfo", "MediaStream", "MediaStreamConstraints",
+    "MediaTrackConstraints", "MediaStreamTrack", "AudioContext", "AudioContextOptions",
+    "AnalyserNode", "MediaStreamAudioSourceNode", "AudioNode", "AudioTrack",
+    "OscillatorNode", "AudioDestinationNode",
+] }
+gloo-timers = { version = "0.3.0", features = ["futures"] }
 

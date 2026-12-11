@@ -28,6 +28,8 @@ This file records verified implementation state. It must be updated as features 
 - Phase 3 invitation management: encrypted invitation-secret redisplay, transactional single-use redemption, revocation, regeneration, expiration checks, rate limiting and participant session cookies.
 - Phase 3 participant profiles: designation, company, project, biography and normalized 512px PNG profile-image uploads with JPEG/PNG/WebP decoding, 5 MB byte limit, dimension/pixel limits and safe object storage.
 - Phase 3 browser validation in separate sessions: direct founder URL reached the waiting room; manual guest code entry reached the guest room; invalid code produced an error; Local URL mode updated links without changing codes; a real PNG upload returned a persisted normalized object key.
+- Phase 4 browser-media implementation: reusable Rust/WASM `MediaController` using `MediaDevices`, `MediaStream`, `MediaStreamTrack`, Web Audio `AudioContext`/`AnalyserNode`, and browser media-element bindings. It requests camera/microphone permission, enumerates camera/microphone/speaker devices, supports device selection and persistent preferences, 1080p/720p/360p constraints, live preview attachment, real microphone level sampling, camera/microphone toggles, speaker test/selection where supported, restart capture and teardown of tracks/audio context on component drop.
+- Phase 4 pre-join routing: redeemed guest and founder invitations now enter `/ready/:id`; the route restores the participant session, identifies the server-authoritative role, requires a successful capture before continuing to the guest room or founder waiting room, and displays secure-context guidance for LAN deployments. The host studio also exposes the same reusable device-check component.
 
 ## Last verified tests and builds
 
@@ -41,12 +43,15 @@ This file records verified implementation state. It must be updated as features 
 - Browser direct-navigation sweep verified `/`, `/login`, `/join/:code`, `/ready/:id`, `/waiting/:id`, `/room/:id`; protected `/admin/episodes` redirected to `/login` without a session.
 - `cargo check-all`: passed.
 - `cargo xtask validate-frontend`: passed.
-- `cargo xtask frontend`: currently blocked in this environment because the installed Dioxus CLI 0.7.11 detects the published workspace Dioxus 0.7.10 mismatch and its automatic `wasm-bindgen-cli` bootstrap cannot download the GitHub artifact. The previously validated bundle remains in `target/dx/fgl-ui/debug/web/public`; no stale bundle was accepted by the xtask during the failed rebuild.
+- `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed after Phase 4 media bindings.
+- `cargo xtask frontend`: currently blocked in this environment because the installed Dioxus CLI 0.7.11 detects the published workspace Dioxus 0.7.10 mismatch and its automatic `wasm-bindgen-cli` bootstrap cannot download the GitHub artifact. The updated UI WASM was nevertheless compiled with Cargo and manually bound with the already-installed `wasm-bindgen 0.2.130`; `cargo xtask validate-frontend` passed against that bundle.
+- Phase 4 browser media verification: not completed in this environment. The Playwright CLI package could not be launched because `npx` stalled while resolving the package, and the Dioxus CLI rebuild is blocked as above. No synthetic or fake media success was recorded.
 
 ## Pending features
 
 - Participant profile image display inside participant rooms and final broadcast overlays.
 - Full camera/microphone device checks and browser media onboarding; participant session creation, cookie persistence and `/api/participant/session` reconnection validation are implemented.
+- Browser-level verification on real webcam/microphone hardware, including device switching, mute/camera toggles, speaker routing and cleanup after navigation.
 - Actual Socket.IO room synchronization and WebRTC media negotiation.
 - Independent browser recording ingestion, recovery and playback library.
 - Audio enhancement, Whisper transcription, Hinglish captions, censorship review, segmentation, editing and final rendering.
