@@ -30,6 +30,9 @@ This file records verified implementation state. It must be updated as features 
 - Phase 3 browser validation in separate sessions: direct founder URL reached the waiting room; manual guest code entry reached the guest room; invalid code produced an error; Local URL mode updated links without changing codes; a real PNG upload returned a persisted normalized object key.
 - Phase 4 browser-media implementation: reusable Rust/WASM `MediaController` using `MediaDevices`, `MediaStream`, `MediaStreamTrack`, Web Audio `AudioContext`/`AnalyserNode`, and browser media-element bindings. It requests camera/microphone permission, enumerates camera/microphone/speaker devices, supports device selection and persistent preferences, 1080p/720p/360p constraints, live preview attachment, real microphone level sampling, camera/microphone toggles, speaker test/selection where supported, restart capture and teardown of tracks/audio context on component drop.
 - Phase 4 pre-join routing: redeemed guest and founder invitations now enter `/ready/:id`; the route restores the participant session, identifies the server-authoritative role, requires a successful capture before continuing to the guest room or founder waiting room, and displays secure-context guidance for LAN deployments. The host studio also exposes the same reusable device-check component.
+- Phase 5 signaling backend: Socketioxide 0.19.1 is mounted on the Axum service with cookie-authenticated namespace connections, authenticated episode room joins, bounded signaling payloads, presence snapshots, presence disconnect cleanup, private target forwarding for offers/answers/ICE/media-control events, and waiting-room isolation. Unauthenticated, cross-episode, unrelated-target and waiting-founder private-media signaling attempts are rejected.
+- Phase 5 ICE configuration: authenticated `/api/participant/ice` returns configured STUN/TURN servers without exposing them to unauthenticated callers. `FGL_STUN_SERVERS`, `FGL_TURN_URL`, `FGL_TURN_USERNAME` and `FGL_TURN_CREDENTIAL` are supported; Cloudflare Tunnel is not used as a media relay.
+- Phase 5 browser transport: Rust/WASM includes a Socket.IO Engine.IO WebSocket client and a bounded four-peer browser mesh wrapper with perfect-negotiation collision handling, SDP offer/answer, trickle ICE, remote stream attachment, connection-state reporting, sender track replacement and browser screen-share track termination fallback.
 
 ## Last verified tests and builds
 
@@ -44,6 +47,11 @@ This file records verified implementation state. It must be updated as features 
 - `cargo check-all`: passed.
 - `cargo xtask validate-frontend`: passed.
 - `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed after Phase 4 media bindings.
+- `cargo check --locked --workspace`: passed after Socketioxide and Phase 5 changes.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed after Phase 5 changes.
+- `cargo test --locked --workspace`: 11 tests passed after Phase 5 dependency integration.
+- `cargo build --locked --release --workspace`: passed after Phase 5 changes.
+- Runtime smoke: release server started on `127.0.0.1:7777`; `/health/live` returned 200 and unauthenticated `/api/participant/ice` returned 401.
 - `cargo xtask frontend`: currently blocked in this environment because the installed Dioxus CLI 0.7.11 detects the published workspace Dioxus 0.7.10 mismatch and its automatic `wasm-bindgen-cli` bootstrap cannot download the GitHub artifact. The updated UI WASM was nevertheless compiled with Cargo and manually bound with the already-installed `wasm-bindgen 0.2.130`; `cargo xtask validate-frontend` passed against that bundle.
 - Phase 4 browser media verification: not completed in this environment. The Playwright CLI package could not be launched because `npx` stalled while resolving the package, and the Dioxus CLI rebuild is blocked as above. No synthetic or fake media success was recorded.
 
@@ -52,7 +60,7 @@ This file records verified implementation state. It must be updated as features 
 - Participant profile image display inside participant rooms and final broadcast overlays.
 - Full camera/microphone device checks and browser media onboarding; participant session creation, cookie persistence and `/api/participant/session` reconnection validation are implemented.
 - Browser-level verification on real webcam/microphone hardware, including device switching, mute/camera toggles, speaker routing and cleanup after navigation.
-- Actual Socket.IO room synchronization and WebRTC media negotiation.
+- Independent-browser WebRTC transmission, screen-share reception, disconnect/reconnect and TURN relay validation.
 - Independent browser recording ingestion, recovery and playback library.
 - Audio enhancement, Whisper transcription, Hinglish captions, censorship review, segmentation, editing and final rendering.
 - Full dashboard host/guest presence and OS CPU/RAM/GPU telemetry.
@@ -61,6 +69,7 @@ This file records verified implementation state. It must be updated as features 
 
 - The installed Dioxus CLI is 0.7.11 while the latest published compatible workspace Dioxus dependencies available to Cargo are 0.7.10. An attempted 0.7.11 dependency alignment was rejected because that version is not published. The CLI's current rebuild also cannot bootstrap wasm-bindgen-cli because GitHub download access is unavailable in this environment.
 - WebRTC remote-network validation requires reachable STUN/TURN infrastructure and browser media permissions.
+- Phase 5 browser validation is not claimed: Playwright could not be launched because `npx` stalled resolving the CLI package in this environment. Actual remote-network validation additionally requires a reachable TURN service for restrictive NAT/firewall paths; Cloudflare Tunnel only carries HTTP/WebSocket signaling.
 - FFmpeg, local AI models and NVIDIA encoder availability must be validated on the deployment host before media claims are made.
 - The browser build was validated with the installed CLI, but its development bundle still emits the Dioxus rebuild toast and browser-console noise; a production `dx build --release` bundle should be selected once the CLI/framework versions are intentionally aligned.
 

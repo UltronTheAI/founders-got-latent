@@ -179,6 +179,10 @@ mod browser {
             Ok(())
         }
 
+        pub fn stream_value(&self) -> Option<JsValue> {
+            self.inner.borrow().stream.clone().map(Into::into)
+        }
+
         pub fn set_camera_enabled(&self, enabled: bool) -> bool {
             let mut inner = self.inner.borrow_mut();
             set_tracks_enabled(inner.stream.as_ref(), true, enabled);
@@ -250,6 +254,22 @@ mod browser {
                 .await
                 .map_err(|error| MediaError::Browser(js_error(error)))?;
             Ok(())
+        }
+
+        pub async fn screen_share(&self) -> Result<JsValue, MediaError> {
+            let window = web_sys::window().ok_or(MediaError::Unsupported)?;
+            let devices = window
+                .navigator()
+                .media_devices()
+                .map_err(|_| MediaError::Unsupported)?;
+            let stream = JsFuture::from(devices.get_display_media().map_err(map_media_error)?)
+                .await
+                .map_err(map_media_error)?
+                .dyn_into::<MediaStream>()
+                .map_err(|_| {
+                    MediaError::Browser("Browser returned an invalid screen-share stream".into())
+                })?;
+            Ok(stream.into())
         }
 
         pub fn stop(&self) {
@@ -347,6 +367,9 @@ impl MediaController {
     pub fn attach_preview(&self, _element_id: &str) -> Result<(), MediaError> {
         Err(MediaError::Unsupported)
     }
+    pub fn stream_value(&self) -> Option<wasm_bindgen::JsValue> {
+        None
+    }
 
     pub fn set_camera_enabled(&self, enabled: bool) -> bool {
         enabled
@@ -361,6 +384,9 @@ impl MediaController {
         Err(MediaError::Unsupported)
     }
     pub async fn set_speaker(&self, _device_id: &str) -> Result<(), MediaError> {
+        Err(MediaError::Unsupported)
+    }
+    pub async fn screen_share(&self) -> Result<wasm_bindgen::JsValue, MediaError> {
         Err(MediaError::Unsupported)
     }
     pub fn stop(&self) {}

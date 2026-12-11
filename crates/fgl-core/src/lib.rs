@@ -33,6 +33,10 @@ pub struct Config {
     pub recording_height: u32,
     pub recording_fps: u32,
     pub session_ttl_hours: i64,
+    pub stun_servers: Vec<String>,
+    pub turn_url: Option<String>,
+    pub turn_username: Option<String>,
+    pub turn_credential: Option<String>,
 }
 
 impl Config {
@@ -62,6 +66,21 @@ impl Config {
             recording_height: env_parse("FGL_RECORDING_HEIGHT", 1080),
             recording_fps: env_parse("FGL_RECORDING_FPS", 30),
             session_ttl_hours: env_parse("FGL_SESSION_TTL", 12),
+            stun_servers: std::env::var("FGL_STUN_SERVERS")
+                .unwrap_or_default()
+                .split([',', ' ', '\n'])
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| value.trim().to_owned())
+                .collect(),
+            turn_url: std::env::var("FGL_TURN_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            turn_username: std::env::var("FGL_TURN_USERNAME")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            turn_credential: std::env::var("FGL_TURN_CREDENTIAL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
         }
     }
     pub fn validate_admin_token(&self) -> Result<()> {

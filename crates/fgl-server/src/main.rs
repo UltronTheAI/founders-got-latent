@@ -16,6 +16,10 @@ use fgl_core::{
 use image::{ImageFormat, imageops::FilterType};
 use serde::Deserialize;
 use serde_json::json;
+use socketioxide::{
+    SocketIo,
+    extract::{Data, SocketRef, State as SocketState},
+};
 use std::{
     io::Cursor,
     net::SocketAddr,
@@ -98,6 +102,24 @@ struct RedeemInput {
     consent: bool,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct SignalPrincipal {
+    role: String,
+    episode_id: Option<String>,
+    participant_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SignalJoin {
+    episode_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SignalEnvelope {
+    target: String,
+    data: serde_json::Value,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
@@ -141,6 +163,8 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn build_router(state: ServerState) -> Router {
+    let (socket_layer, io) = SocketIo::builder().with_state(state.clone()).build_layer();
+    io.ns("/", signaling_connect);
     let protected = Router::new()
         .route("/api/episodes", get(get_episodes).post(new_episode))
         .route(
@@ -193,6 +217,7 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/invitations/{code}/preview", get(invitation_preview))
         .route("/api/invitations/{code}/redeem", post(redeem))
         .route("/api/participant/session", get(participant_session))
+        .route("/api/participant/ice", get(participant_ice_servers))
         .merge(protected)
         .nest_service(
             "/assets",
@@ -203,9 +228,239 @@ fn build_router(state: ServerState) -> Router {
             get_service(ServeDir::new(frontend_dir().join("wasm"))),
         )
         .with_state(state)
+        .layer(socket_layer)
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
         .fallback(frontend_fallback)
+}
+
+async fn signaling_connect(socket: SocketRef, SocketState(state): SocketState<ServerState>) {
+    let principal = match authenticate_signaling(&state, &socket).await {
+        Ok(principal) => principal,
+        Err(message) => {
+            let payload = json!({"error": message});
+            let _ = socket.emit("signal.error", &payload);
+            let _ = socket.disconnect();
+            return;
+        }
+    };
+    let socket_id = socket.id.to_string();
+    state.app.presence.insert(
+        socket_id.clone(),
+        serde_json::to_string(&json!({
+            "role": principal.role,
+            "episode_id": principal.episode_id,
+            "participant_id": principal.participant_id,
+            "room": serde_json::Value::Null,
+        }))
+        .unwrap_or_else(|_| "{}".to_owned()),
+    );
+
+    let state_for_join = state.clone();
+    let principal_for_join = principal.clone();
+    socket.on(
+        "signal.join",
+        move |socket: SocketRef, Data(input): Data<SignalJoin>| {
+            let state = state_for_join.clone();
+            let principal = principal_for_join.clone();
+            async move {
+                if let Err(message) = signaling_join(socket.clone(), state, principal, input).await
+                {
+                    let _ = socket.emit("signal.error", &json!({"error":message}));
+                }
+            }
+        },
+    );
+
+    for event in [
+        "webrtc.offer",
+        "webrtc.answer",
+        "webrtc.ice",
+        "media.control",
+    ] {
+        let state = state.clone();
+        let principal = principal.clone();
+        socket.on(
+            event,
+            move |socket: SocketRef, Data(input): Data<SignalEnvelope>| {
+                let state = state.clone();
+                let principal = principal.clone();
+                async move {
+                    if let Err(message) =
+                        forward_signaling_event(socket.clone(), state, principal, event, input)
+                            .await
+                    {
+                        let _ = socket.emit("signal.error", &json!({"error":message}));
+                    }
+                }
+            },
+        );
+    }
+
+    let state_for_disconnect = state.clone();
+    socket.on_disconnect(move |socket: SocketRef| {
+        let state = state_for_disconnect.clone();
+        async move {
+            if let Some((_, value)) = state.app.presence.remove(&socket.id.to_string())
+                && let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&value)
+                && let Some(room) = metadata["room"].as_str().map(str::to_owned)
+            {
+                let _ = socket
+                    .to(room)
+                    .emit(
+                        "presence.left",
+                        &json!({"socket_id": socket.id.to_string()}),
+                    )
+                    .await;
+            }
+        }
+    });
+    let _ = socket.emit("signal.authenticated", &principal);
+}
+
+async fn authenticate_signaling(
+    state: &ServerState,
+    socket: &SocketRef,
+) -> Result<SignalPrincipal, String> {
+    let headers = &socket.req_parts().headers;
+    let token = cookie_value(headers, "fgl_session")
+        .map(|token| ("fgl_session", token))
+        .or_else(|| {
+            cookie_value(headers, "fgl_participant").map(|token| ("fgl_participant", token))
+        })
+        .ok_or_else(|| "authenticated session required".to_owned())?;
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
+        "SELECT role,episode_id,participant_id,expires_at FROM sessions WHERE token_hash=?",
+    )
+    .bind(hash_secret(&token.1))
+    .fetch_optional(&state.app.db)
+    .await
+    .map_err(|_| "unable to validate signaling session".to_owned())?
+    .filter(|(_, _, _, expires_at)| {
+        fgl_core::parse_time(expires_at).is_some_and(|expiry| expiry > Utc::now())
+    })
+    .ok_or_else(|| "signaling session expired".to_owned())?;
+    if token.0 == "fgl_session" && row.0 != "admin" {
+        return Err("administrative signaling session required".into());
+    }
+    if token.0 == "fgl_participant" && row.0 == "admin" {
+        return Err("participant signaling session required".into());
+    }
+    Ok(SignalPrincipal {
+        role: row.0,
+        episode_id: row.1,
+        participant_id: row.2,
+    })
+}
+
+async fn signaling_join(
+    socket: SocketRef,
+    state: ServerState,
+    principal: SignalPrincipal,
+    input: SignalJoin,
+) -> Result<(), String> {
+    let episode_id = uuid::Uuid::parse_str(&input.episode_id)
+        .map_err(|_| "invalid episode".to_owned())?
+        .to_string();
+    if principal.role != "admin" && principal.episode_id.as_deref() != Some(&episode_id) {
+        return Err("episode authorization failed".into());
+    }
+    let room = if principal.role == "founder" {
+        let participant_id = principal
+            .participant_id
+            .as_deref()
+            .ok_or_else(|| "participant identity missing".to_owned())?;
+        let state_value: Option<String> = sqlx::query_scalar("SELECT state FROM queue_entries WHERE participant_id=? AND episode_id=? ORDER BY updated_at DESC LIMIT 1")
+            .bind(participant_id).bind(&episode_id).fetch_optional(&state.app.db).await.map_err(|_| "unable to validate founder admission".to_owned())?;
+        match state_value.as_deref() {
+            Some("ON_STAGE") | Some("PRESENTING") | Some("COMPLETED") => {
+                format!("episode:{episode_id}:stage")
+            }
+            _ => format!("episode:{episode_id}:waiting"),
+        }
+    } else {
+        format!("episode:{episode_id}:stage")
+    };
+    socket.join(room.clone());
+    if let Some(mut entry) = state.app.presence.get_mut(&socket.id.to_string()) {
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&entry).map_err(|_| "invalid signaling state".to_owned())?;
+        metadata["episode_id"] = json!(episode_id);
+        metadata["room"] = json!(room);
+        *entry = serde_json::to_string(&metadata)
+            .map_err(|_| "unable to save signaling state".to_owned())?;
+    }
+    let snapshot: Vec<serde_json::Value> = state
+        .app
+        .presence
+        .iter()
+        .filter_map(|entry| {
+            let metadata = serde_json::from_str::<serde_json::Value>(entry.value()).ok()?;
+            (metadata["room"].as_str() == Some(room.as_str())).then(|| {
+                json!({
+                    "socket_id": entry.key(),
+                    "role": metadata["role"],
+                    "participant_id": metadata["participant_id"],
+                })
+            })
+        })
+        .collect();
+    socket
+        .emit("presence.snapshot", &snapshot)
+        .map_err(|_| "unable to send presence snapshot".to_owned())?;
+    let joined = json!({"room":room,"role":principal.role,"mesh_limit":4});
+    socket
+        .emit("signal.joined", &joined)
+        .map_err(|_| "unable to confirm signaling room".to_owned())?;
+    let presence = json!({"socket_id":socket.id.to_string(),"role":principal.role,"participant_id":principal.participant_id});
+    let _ = socket.to(room).emit("presence.joined", &presence).await;
+    Ok(())
+}
+
+async fn forward_signaling_event(
+    socket: SocketRef,
+    state: ServerState,
+    principal: SignalPrincipal,
+    event: &'static str,
+    input: SignalEnvelope,
+) -> Result<(), String> {
+    if input.target.len() > 128
+        || serde_json::to_vec(&input.data)
+            .map(|bytes| bytes.len() > 256 * 1024)
+            .unwrap_or(true)
+    {
+        return Err("signaling message exceeds the bounded size limit".into());
+    }
+    let sender = socket.id.to_string();
+    let sender_metadata = state
+        .app
+        .presence
+        .get(&sender)
+        .ok_or_else(|| "signaling session is not joined to a room".to_owned())?;
+    let sender_json: serde_json::Value = serde_json::from_str(&sender_metadata)
+        .map_err(|_| "invalid signaling presence".to_owned())?;
+    let room = sender_json["room"]
+        .as_str()
+        .filter(|room| !room.ends_with(":waiting"))
+        .ok_or_else(|| "waiting-room participants cannot access private studio media".to_owned())?
+        .to_owned();
+    let target_metadata = state
+        .app
+        .presence
+        .get(&input.target)
+        .ok_or_else(|| "target participant is not connected".to_owned())?;
+    let target_json: serde_json::Value =
+        serde_json::from_str(&target_metadata).map_err(|_| "invalid target presence".to_owned())?;
+    if target_json["room"].as_str() != Some(room.as_str()) {
+        return Err("target participant is outside the authorized signaling room".into());
+    }
+    let envelope = json!({"from":sender,"role":principal.role,"data":input.data});
+    socket
+        .to(input.target)
+        .emit(event, &envelope)
+        .await
+        .map_err(|_| "target participant disconnected".to_owned())?;
+    Ok(())
 }
 
 fn frontend_dir() -> PathBuf {
@@ -1505,6 +1760,49 @@ async fn participant_session(
         Ok(Some((role, episode_id, participant_id, expires_at))) if fgl_core::parse_time(&expires_at).is_some_and(|value| value > Utc::now()) => (StatusCode::OK, axum::Json(json!({"authenticated":true,"role":role,"episode_id":episode_id,"participant_id":participant_id}))).into_response(),
         _ => auth_error(StatusCode::UNAUTHORIZED, "participant session expired"),
     }
+}
+
+async fn participant_ice_servers(State(s): State<ServerState>, headers: HeaderMap) -> Response {
+    let token =
+        cookie_value(&headers, "fgl_participant").or_else(|| cookie_value(&headers, "fgl_session"));
+    let Some(token) = token else {
+        return auth_error(
+            StatusCode::UNAUTHORIZED,
+            "authenticated participant session required",
+        );
+    };
+    let valid =
+        sqlx::query_scalar::<_, String>("SELECT expires_at FROM sessions WHERE token_hash=?")
+            .bind(hash_secret(&token))
+            .fetch_optional(&s.app.db)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|expires_at| {
+                fgl_core::parse_time(&expires_at).is_some_and(|expiry| expiry > Utc::now())
+            });
+    if !valid {
+        return auth_error(StatusCode::UNAUTHORIZED, "signaling session expired");
+    }
+    let mut servers = Vec::new();
+    for url in &s.app.config.stun_servers {
+        servers.push(json!({"urls": [url]}));
+    }
+    if let Some(url) = &s.app.config.turn_url {
+        let mut server = json!({"urls":[url]});
+        if let Some(username) = &s.app.config.turn_username {
+            server["username"] = json!(username);
+        }
+        if let Some(credential) = &s.app.config.turn_credential {
+            server["credential"] = json!(credential);
+        }
+        servers.push(server);
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"servers":servers,"relay_required_for_restrictive_nat":true})),
+    )
+        .into_response()
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {

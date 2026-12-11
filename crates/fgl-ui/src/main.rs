@@ -5,9 +5,14 @@ use dioxus_router::{Link, Outlet, Routable, Router, use_navigator};
 use fgl_ui::{Episode, Invitation};
 use gloo_net::http::Request;
 use media::{DeviceOption, MediaController};
-use std::{cell::Cell, rc::Rc};
+use realtime::{RealtimeClient, configure_ice};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 mod media;
+mod realtime;
 
 const STYLE: Asset = asset!("/assets/app.css");
 const FAVICON: Asset = asset!("/assets/favicon.svg");
@@ -571,7 +576,7 @@ fn EpisodeEditor(item: Episode) -> Element {
 
 #[component]
 fn Studio(id: String) -> Element {
-    rsx! { Page { title: "Studio", subtitle: "Episode {id}", DeviceCheck { role: "host", episode_id: id.clone() }, div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
+    rsx! { Page { title: "Studio", subtitle: "Episode {id}", DeviceCheck { role: "host", episode_id: id.clone() }, RealtimePanel { episode_id: id.clone() }, div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
 }
 #[component]
 fn Recordings() -> Element {
@@ -933,11 +938,96 @@ fn DeviceCheck(role: String, episode_id: String) -> Element {
 #[component]
 fn Waiting(id: String) -> Element {
     let session = use_resource(|| async { fetch_participant_session().await });
-    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){section{class:"panel",h2{"You are in the founder queue"},p{"Participant: {value[\"participant_id\"]}"},p{class:"muted","The host will admit you when ready."}}} } }
+    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){section{class:"panel",h2{"You are in the founder queue"},p{"Participant: {value[\"participant_id\"]}"},p{class:"muted","The host will admit you when ready."}} RealtimePanel { episode_id: id.clone() }} } }
 }
 #[component]
 fn Room(id: String) -> Element {
-    rsx! { Page { title: "Guest room", subtitle: "Episode {id}", section { class: "panel", h2 { "Guest participant" }, p { "Your invitation is accepted. Device checks and studio admission are next." } } } }
+    rsx! { Page { title: "Guest room", subtitle: "Episode {id}", section { class: "panel", h2 { "Guest participant" }, p { "Your invitation is accepted. The authorized mesh room is active." } } RealtimePanel { episode_id: id } } }
+}
+
+#[component]
+fn RealtimePanel(episode_id: String) -> Element {
+    let controller = use_hook(MediaController::default);
+    let client = use_hook(|| Rc::new(RefCell::new(None::<RealtimeClient>)));
+    let mut status = use_signal(|| "Starting local media…".to_owned());
+    let sharing = use_signal(|| false);
+    use_drop({
+        let controller = controller.clone();
+        let client = client.clone();
+        move || {
+            if let Some(client) = client.borrow().as_ref() {
+                client.close();
+            }
+            controller.stop();
+        }
+    });
+    use_effect({
+        let controller = controller.clone();
+        let client = client.clone();
+        let episode_id = episode_id.clone();
+        move || {
+            let loop_controller = controller.clone();
+            let loop_client = client.clone();
+            let loop_episode_id = episode_id.clone();
+            spawn(async move {
+                if let Ok(response) = Request::get("/api/participant/ice")
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await
+                    && let Ok(value) = response.json::<serde_json::Value>().await
+                {
+                    configure_ice(&value);
+                }
+                match loop_controller.start(None, None, 1280, 720).await {
+                    Ok(_) => {
+                        let _ = loop_controller.attach_preview("fgl-local-media");
+                        if let Some(stream) = loop_controller.stream_value() {
+                            let status_cell = Rc::new(RefCell::new(status));
+                            let state = {
+                                let status_cell = status_cell.clone();
+                                Rc::new(move |message: String| {
+                                    status_cell.borrow_mut().set(message)
+                                })
+                            };
+                            match RealtimeClient::connect(loop_episode_id, stream, state) {
+                                Ok(connection) => {
+                                    *loop_client.borrow_mut() = Some(connection);
+                                    status.set("Authenticated signaling connected".into());
+                                }
+                                Err(message) => status.set(message),
+                            }
+                        }
+                    }
+                    Err(message) => status.set(format!("Media unavailable: {message}")),
+                }
+            });
+        }
+    });
+    let start_screen_share = {
+        let controller = controller.clone();
+        let client = client.clone();
+        move |_| {
+            let controller = controller.clone();
+            let client = client.clone();
+            let mut sharing = sharing;
+            let mut status = status;
+            spawn(async move {
+                match controller.screen_share().await {
+                    Ok(stream) => {
+                        if let Some(client) = client.borrow().as_ref() {
+                            client.replace_stream(stream);
+                            sharing.set(true);
+                            status.set(
+                                "Screen share active; browser stop controls are monitored".into(),
+                            );
+                        }
+                    }
+                    Err(message) => status.set(format!("Screen share unavailable: {message}")),
+                }
+            });
+        }
+    };
+    rsx! { section { class: "panel realtime-panel", h2 { "Live connection" }, video { id: "fgl-local-media", class: "device-preview", autoplay: true, muted: true, playsinline: true }, div { id: "fgl-remote-grid", class: "remote-grid" }, div { class: "actions", button { onclick: start_screen_share, if sharing() { "Screen sharing active" } else { "Share screen" } } }, p { class: "muted", "{status}" } } }
 }
 #[component]
 fn NotFound(route: Vec<String>) -> Element {
