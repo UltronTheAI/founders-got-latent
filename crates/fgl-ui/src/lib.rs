@@ -19,7 +19,21 @@ pub struct Episode {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Invitation {
+    #[serde(default)]
+    pub id: Option<String>,
     pub kind: String,
+    #[serde(default)]
+    pub slot_label: String,
+    #[serde(default)]
+    pub designation: String,
+    #[serde(default)]
+    pub company: String,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub uses: i64,
+    #[serde(default)]
     pub url: String,
+    #[serde(default)]
     pub code: String,
 }

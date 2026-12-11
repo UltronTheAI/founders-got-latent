@@ -19,6 +19,8 @@ enum Route {
     Admin {},
     #[route("/admin/episodes")]
     Episodes {},
+    #[route("/admin/episodes/:id")]
+    EpisodeDetails { id: String },
     #[route("/admin/invitations")]
     Invitations {},
     #[route("/admin/studio/:id")]
@@ -134,7 +136,7 @@ fn AdminLayout() -> Element {
         div { class: "app-shell",
             aside { class: "sidebar",
                 div { class: "brand", "FGL" }
-                nav { Link { to: Route::Admin {}, "Overview" } Link { to: Route::Episodes {}, "Episodes" } Link { to: Route::Invitations {}, "Invitations" } Link { to: Route::Recordings {}, "Recordings" } Link { to: Route::Settings {}, "Settings" } }
+                nav { Link { to: Route::Admin {}, "Overview" } Link { to: Route::Episodes {}, "Episodes" } Link { to: Route::Invitations {}, "Invitations" } Link { to: Route::Studio { id: selected_episode() }, "Studio" } Link { to: Route::Recordings {}, "Recordings" } Link { to: Route::Settings {}, "Settings" } }
                 button { class: "sidebar-logout", onclick: logout, "Log out" }
             }
             section { class: "page", Outlet::<Route> {} }
@@ -223,66 +225,126 @@ fn Admin() -> Element {
 
 #[component]
 fn Episodes() -> Element {
+    let nav = use_navigator();
     let mut title = use_signal(String::new);
+    let mut description = use_signal(String::new);
     let mut number = use_signal(|| "1".to_string());
-    let mut result = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let mut refresh = use_signal(|| 0u64);
+    let episodes = use_resource(move || {
+        let _ = refresh();
+        async move { fetch_episodes().await }
+    });
     let submit = move |_| {
-        let title = title.read().clone();
-        let number = number.read().parse::<i64>().unwrap_or(1);
+        let title_value = title.read().trim().to_string();
+        let description_value = description.read().clone();
+        let number_value = number.read().parse::<i64>().unwrap_or(1);
+        if title_value.is_empty() {
+            error.set(Some("Episode title is required".into()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let nav = nav;
         spawn(async move {
-            let response = Request::post("/api/episodes")
+            let result = Request::post("/api/episodes")
                 .credentials(web_sys::RequestCredentials::Include)
                 .header("content-type", "application/json")
-                .body(serde_json::json!({"number":number,"title":title}).to_string())
-                .unwrap()
-                .send()
-                .await;
-            result.set(Some(if response.as_ref().is_ok_and(|r| r.ok()) {
-                "Episode created".into()
-            } else {
-                "Unable to create episode".into()
-            }));
+                .body(serde_json::json!({"number":number_value,"title":title_value,"description":description_value}).to_string()).unwrap()
+                .send().await;
+            busy.set(false);
+            match result {
+                Ok(response) if response.ok() => match response.json::<serde_json::Value>().await {
+                    Ok(value) => {
+                        if let Some(id) = value["episode"]["id"].as_str() {
+                            persist_selected_episode(id);
+                            refresh += 1;
+                            nav.push(Route::EpisodeDetails { id: id.to_string() });
+                        } else {
+                            error.set(Some(
+                                "The server did not return the created episode ID".into(),
+                            ));
+                        }
+                    }
+                    Err(_) => error.set(Some("Episode creation returned invalid data".into())),
+                },
+                Ok(response) => error.set(Some(format!(
+                    "Unable to create episode ({})",
+                    response.status()
+                ))),
+                Err(_) => error.set(Some("Unable to reach the server".into())),
+            }
         });
     };
-    rsx! { Page { title: "Episodes", subtitle: "Create and manage your interview episodes.", form { class: "panel form", onsubmit: move |event| { event.prevent_default(); submit(()); }, input { placeholder: "Episode number", value: "{number}", oninput: move |e| number.set(e.value()) } input { placeholder: "Episode title", value: "{title}", oninput: move |e| title.set(e.value()) } button { "Create episode" } if let Some(message)=result(){ p { class: "status", "{message}" } } } } }
+    rsx! { Page { title: "Episodes", subtitle: "Create and manage your interview episodes.",
+        div { class: "panel form",
+            h2 { "Create episode" }
+            input { placeholder: "Episode number", value: "{number}", oninput: move |e| number.set(e.value()) }
+            input { placeholder: "Episode title", value: "{title}", oninput: move |e| title.set(e.value()) }
+            textarea { placeholder: "Description", value: "{description}", oninput: move |e| description.set(e.value()) }
+            button { disabled: busy(), onclick: submit, if busy() { "Creating…" } else { "Create episode" } }
+            if let Some(message)=error(){ p { class: "error", "{message}" } }
+        }
+        if episodes.read().is_none() { p { class: "muted", "Loading episodes…" } }
+        if let Some(Err(message)) = episodes.read().as_ref() { p { class: "error", "{message}" } }
+        if let Some(Ok(items)) = episodes.read().as_ref() {
+            if items.is_empty() { section { class: "panel empty-state", h2 { "No episodes yet" }, p { class: "muted", "Create your first episode above." } } }
+            if !items.is_empty() { section { class: "panel", h2 { "Episodes" }, div { class: "episode-list", for item in items.iter() { article { class: "episode-card", h3 { "Episode {item.number}: {item.title}" }, p { class: "muted", "{item.state}" }, p { "{item.description}" }, div { class: "actions", Link { to: Route::EpisodeDetails { id: item.id.clone() }, "Open" } Link { to: Route::Studio { id: item.id.clone() }, "Open Studio" } Link { to: Route::Invitations {}, "Manage Participants" } } } } } } }
+        }
+    } }
 }
 
 #[component]
 fn Invitations() -> Element {
-    let mut local = use_signal(|| false);
-    let mut episode = use_signal(String::new);
-    let mut invitation = use_signal(|| None::<Invitation>);
-    let mut error = use_signal(|| None::<String>);
-    let create = move |_| {
-        let id = episode.read().clone();
-        let local_mode = local();
-        spawn(async move {
-            let response = Request::post(&format!("/api/episodes/{id}/invitations"))
-                .credentials(web_sys::RequestCredentials::Include)
-                .header("content-type", "application/json")
-                .body(r#"{"kind":"founder"}"#)
-                .unwrap()
-                .send()
-                .await;
-            match response {
-                Ok(response) if response.ok() => {
-                    let value = response.json::<Invitation>().await.unwrap();
-                    invitation.set(Some(if local_mode {
-                        Invitation {
-                            url: value
-                                .url
-                                .replace("https://record.bluelizard.sbs", "http://localhost:7777"),
-                            ..value
-                        }
-                    } else {
-                        value
-                    }));
-                }
-                _ => error.set(Some("Create an episode and sign in first".into())),
-            }
-        });
-    };
-    rsx! { Page { title: "Invitations", subtitle: "Generate authenticated guest and founder invitations.", label { input { r#type: "checkbox", checked: local(), onchange: move |e| local.set(e.checked()) } " Local Mode — localhost links only work on this computer" } div { class: "panel form", input { placeholder: "Episode ID", value: "{episode}", oninput: move |e| episode.set(e.value()) } button { onclick: create, "Generate founder invitation" } if let Some(item)=invitation(){ p { class: "mono", "{item.kind}: {item.url}" } button { onclick: move |_| { let url=item.url.clone(); spawn(async move { if let Some(clipboard)=web_sys::window().map(|window|window.navigator().clipboard()) { let _=wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&url)).await; } }); }, "Copy URL" } } if let Some(message)=error(){p{class:"error","{message}"}} } } }
+    let episodes = use_resource(|| async { fetch_episodes().await });
+    let mut selected = use_signal(selected_episode);
+    let invitations = use_resource(move || {
+        let id = selected.read().clone();
+        async move { fetch_invitations(&id).await }
+    });
+    let mut mode = use_signal(|| "public".to_string());
+    rsx! { Page { title: "Invitations", subtitle: "Guest and founder slots for the selected episode.",
+        label { "Episode " select { value: "{selected}", onchange: move |e| { selected.set(e.value()); persist_selected_episode(&e.value()); }, option { value: "", "Select an episode" } if let Some(Ok(items)) = episodes.read().as_ref() { for item in items { option { value: "{item.id}", "Episode {item.number}: {item.title}" } } } } }
+        div { class: "panel form", label { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| mode.set(e.value()), option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } p { class: "muted", "Local links only work on the computer hosting FGL." } }
+        if invitations.read().is_none() { p { class: "muted", "Loading invitations…" } }
+        if let Some(Err(message)) = invitations.read().as_ref() { p { class: "error", "{message}" } }
+        if let Some(Ok(items)) = invitations.read().as_ref() { if items.is_empty() { p { class: "muted", "No invitations for this episode." } } if !items.is_empty() { section { class: "panel", h2 { "Participant slots ({items.len()})" }, for item in items.iter().cloned() { InvitationEditor { item, mode: mode() } } } } }
+    } }
+}
+
+#[component]
+fn InvitationEditor(item: Invitation, mode: String) -> Element {
+    let mut value = use_signal(|| item.clone());
+    let current = value.read().clone();
+    let link = invitation_url(&current.code, &mode);
+    rsx! { div { class: "invitation-row", h3 { "{current.slot_label}" }, p { class: "muted", "{current.kind} · {current.designation} · {current.company}" }, input { placeholder: "Participant name", value: "{current.slot_label}", oninput: move |e| value.write().slot_label = e.value() }, input { placeholder: "Professional designation", value: "{current.designation}", oninput: move |e| value.write().designation = e.value() }, input { placeholder: "Company", value: "{current.company}", oninput: move |e| value.write().company = e.value() }, p { class: "mono", if link.is_empty() { "Invitation secret is only returned when generated; existing hashed secrets cannot be redisplayed." } else { "{link}" } }, button { onclick: move |_| { let item = value.read().clone(); if let Some(id) = item.id.clone() { spawn(async move { let _ = Request::put(&format!("/api/invitations/{id}")).credentials(web_sys::RequestCredentials::Include).header("content-type","application/json").body(serde_json::json!({"name":item.slot_label,"designation":item.designation,"company":item.company}).to_string()).unwrap().send().await; }); } }, "Save participant" }, if !link.is_empty() { button { onclick: move |_| copy_text(link.clone()), "Copy URL" } } } }
+}
+
+#[component]
+fn EpisodeDetails(id: String) -> Element {
+    let episode_id = id.clone();
+    let episode = use_resource(move || {
+        let id = episode_id.clone();
+        async move {
+            fetch_episodes()
+                .await
+                .ok()
+                .and_then(|items| items.into_iter().find(|item| item.id == id))
+        }
+    });
+    let invitations = use_resource(move || {
+        let id = id.clone();
+        async move { fetch_invitations(&id).await }
+    });
+    rsx! { Page { title: "Episode details", subtitle: "Review participants, invitations and studio controls.",
+        if episode.read().is_none() { p { class: "muted", "Loading episode…" } }
+        if let Some(Some(item)) = episode.read().as_ref() { section { class: "panel", h2 { "Episode {item.number}: {item.title}" }, p { "{item.description}" }, p { class: "muted", "State: {item.state}" }, div { class: "actions", Link { to: Route::Studio { id: item.id.clone() }, "Open Studio" } Link { to: Route::Invitations {}, "Manage Participants" } } } }
+        if let Some(None) = episode.read().as_ref() { p { class: "error", "Episode not found or could not be loaded." } }
+        if invitations.read().is_none() { p { class: "muted", "Loading participant slots…" } }
+        if let Some(Err(message)) = invitations.read().as_ref() { p { class: "error", "{message}" } }
+        if let Some(Ok(items)) = invitations.read().as_ref() { section { class: "panel", h2 { "Participant slots ({items.len()})" }, for item in items { div { class: "status-row", span { "{item.slot_label}" }, span { class: "muted", "{item.kind} · {item.designation} · {item.company}" } } } } }
+    } }
 }
 
 #[component]
@@ -383,4 +445,74 @@ fn Metric(label: String, value: String) -> Element {
 #[component]
 fn Panel(title: String, body: String) -> Element {
     rsx! { section { class: "panel", h2 { "{title}" } p { class: "muted", "{body}" } } }
+}
+
+async fn fetch_episodes() -> Result<Vec<Episode>, String> {
+    let response = Request::get("/api/episodes")
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the server".to_string())?;
+    if !response.ok() {
+        return Err(format!("Episode request failed ({})", response.status()));
+    }
+    response
+        .json::<Vec<Episode>>()
+        .await
+        .map_err(|_| "The server returned invalid episode data".to_string())
+}
+
+async fn fetch_invitations(id: &str) -> Result<Vec<Invitation>, String> {
+    if id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let response = Request::get(&format!("/api/episodes/{id}/invitations"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the server".to_string())?;
+    if !response.ok() {
+        return Err(format!("Invitation request failed ({})", response.status()));
+    }
+    let value = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| "The server returned invalid invitation data".to_string())?;
+    serde_json::from_value(value["items"].clone())
+        .map_err(|_| "The server returned invalid invitation data".to_string())
+}
+
+fn selected_episode() -> String {
+    web_sys::window()
+        .and_then(|window| window.local_storage().ok().flatten())
+        .and_then(|storage| storage.get_item("fgl_selected_episode").ok().flatten())
+        .unwrap_or_default()
+}
+
+fn persist_selected_episode(id: &str) {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    {
+        let _ = storage.set_item("fgl_selected_episode", id);
+    }
+}
+
+fn invitation_url(code: &str, mode: &str) -> String {
+    if code.is_empty() {
+        return String::new();
+    }
+    let base = match mode {
+        "local" => "http://localhost:7777",
+        "lan" => "http://127.0.0.1:7777",
+        _ => "https://record.bluelizard.sbs",
+    };
+    format!("{base}/join/{code}")
+}
+
+fn copy_text(value: String) {
+    spawn(async move {
+        if let Some(clipboard) = web_sys::window().map(|window| window.navigator().clipboard()) {
+            let _ = wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&value)).await;
+        }
+    });
 }

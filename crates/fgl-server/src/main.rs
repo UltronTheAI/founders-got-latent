@@ -7,8 +7,8 @@ use axum::{
     routing::{get, get_service, post},
 };
 use fgl_core::{
-    AppState, Config, Event, Storage, create_episode, create_invitation, join_queue, open_database,
-    queue, redeem_invitation,
+    AppState, Config, Event, Storage, create_episode_with_slots, create_invitation, join_queue,
+    open_database, queue, redeem_invitation,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -55,6 +55,12 @@ struct ProfileInput {
     biography: String,
     website: String,
 }
+#[derive(Deserialize)]
+struct InvitationEdit {
+    name: Option<String>,
+    designation: Option<String>,
+    company: Option<String>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -98,7 +104,14 @@ async fn main() -> anyhow::Result<()> {
 fn build_router(state: ServerState) -> Router {
     let protected = Router::new()
         .route("/api/episodes", get(get_episodes).post(new_episode))
-        .route("/api/episodes/{id}/invitations", post(invite))
+        .route(
+            "/api/episodes/{id}/invitations",
+            get(get_invitations).post(invite),
+        )
+        .route(
+            "/api/invitations/{invitation_id}",
+            axum::routing::put(update_invitation),
+        )
         .route("/api/episodes/{id}/queue", get(get_queue))
         .route("/api/session", get(session))
         .route("/api/profile", get(profile).put(update_profile))
@@ -137,7 +150,21 @@ fn frontend_service() -> ServeDir<ServeFile> {
 }
 
 async fn ensure_frontend_assets() -> anyhow::Result<()> {
-    if frontend_dir().join("index.html").exists() {
+    let index = frontend_dir().join("index.html");
+    let source_newer = [
+        "crates/fgl-ui/src/main.rs",
+        "crates/fgl-ui/src/lib.rs",
+        "crates/fgl-ui/assets/app.css",
+    ]
+    .iter()
+    .filter_map(|path| std::fs::metadata(path).ok()?.modified().ok())
+    .any(|modified| {
+        std::fs::metadata(&index)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .is_none_or(|built| modified > built)
+    });
+    if index.exists() && !source_newer {
         return Ok(());
     }
     info!("frontend bundle missing; building Dioxus Web assets");
@@ -412,7 +439,7 @@ async fn new_episode(
     State(s): State<ServerState>,
     Json(i): Json<EpisodeInput>,
 ) -> impl IntoResponse {
-    match create_episode(
+    match create_episode_with_slots(
         &s.app.db,
         i.number,
         &i.title,
@@ -420,10 +447,58 @@ async fn new_episode(
     )
     .await
     {
-        Ok(e) => (StatusCode::CREATED, axum::Json(json!(e))),
+        Ok((e, slots)) => {
+            let invitations = slots.into_iter().map(|(id, kind, code)| json!({"id":id,"kind":kind,"code":code,"url":format!("{}/join/{}",s.app.config.public_url,code)})).collect::<Vec<_>>();
+            (
+                StatusCode::CREATED,
+                axum::Json(json!({"episode":e,"invitations":invitations})),
+            )
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error":e.to_string()})),
+        ),
+    }
+}
+
+async fn get_invitations(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+) -> impl IntoResponse {
+    let rows = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>("SELECT id,kind,slot_label,designation,company,uses,revoked FROM invitations WHERE episode_id=? ORDER BY kind,slot_label")
+        .bind(id).fetch_all(&s.app.db).await;
+    match rows {
+        Ok(rows) => (
+            StatusCode::OK,
+            axum::Json(
+                json!({"items":rows.into_iter().map(|(id,kind,label,designation,company,uses,revoked)| json!({"id":id,"kind":kind,"slot_label":label,"designation":designation,"company":company,"uses":uses,"revoked":revoked != 0})).collect::<Vec<_>>()}),
+            ),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to load invitations"})),
+        ),
+    }
+}
+
+async fn update_invitation(
+    Path(invitation_id): Path<String>,
+    State(s): State<ServerState>,
+    Json(input): Json<InvitationEdit>,
+) -> impl IntoResponse {
+    let result = sqlx::query("UPDATE invitations SET slot_label=COALESCE(?,slot_label),designation=COALESCE(?,designation),company=COALESCE(?,company) WHERE id=?")
+        .bind(input.name).bind(input.designation).bind(input.company).bind(invitation_id).execute(&s.app.db).await;
+    match result {
+        Ok(result) if result.rows_affected() == 1 => {
+            (StatusCode::OK, axum::Json(json!({"saved":true})))
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":"invitation not found"})),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to update invitation"})),
         ),
     }
 }

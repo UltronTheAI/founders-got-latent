@@ -14,4 +14,4 @@ serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen = "0.2.105"
 wasm-bindgen-futures = "0.4.55"
-web-sys = { version = "0.3.82", features = ["Window", "Navigator", "Clipboard", "RequestCredentials"] }
+web-sys = { version = "0.3.82", features = ["Window", "Navigator", "Clipboard", "RequestCredentials", "Storage"] }

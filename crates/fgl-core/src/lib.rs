@@ -281,6 +281,47 @@ pub async fn create_episode(
         updated_at: t,
     })
 }
+
+pub async fn create_episode_with_slots(
+    db: &SqlitePool,
+    number: i64,
+    title: &str,
+    description: &str,
+) -> Result<(Episode, Vec<(Uuid, String, String)>)> {
+    let mut tx = db.begin().await?;
+    let id = Uuid::new_v4();
+    let t = now();
+    sqlx::query("INSERT INTO episodes (id,number,title,description,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(id.to_string()).bind(number).bind(title).bind(description).bind("DRAFT").bind(&t).bind(&t).execute(&mut *tx).await?;
+    let mut slots = Vec::with_capacity(9);
+    for (kind, count) in [("guest", 2), ("founder", 7)] {
+        for index in 1..=count {
+            let invitation_id = Uuid::new_v4();
+            let code = secure_code();
+            let label = format!(
+                "{} {}",
+                if kind == "guest" { "Guest" } else { "Founder" },
+                index
+            );
+            sqlx::query("INSERT INTO invitations (id,episode_id,kind,code_hash,expires_at,slot_label) VALUES (?,?,?,?,?,?)")
+                .bind(invitation_id.to_string()).bind(id.to_string()).bind(kind).bind(hash_secret(&code)).bind(expiry(168)).bind(&label).execute(&mut *tx).await?;
+            slots.push((invitation_id, kind.to_string(), code));
+        }
+    }
+    tx.commit().await?;
+    Ok((
+        Episode {
+            id,
+            number,
+            title: title.into(),
+            description: description.into(),
+            state: "DRAFT".into(),
+            created_at: t.clone(),
+            updated_at: t,
+        },
+        slots,
+    ))
+}
 pub async fn create_invitation(
     db: &SqlitePool,
     episode_id: Uuid,
@@ -424,6 +465,31 @@ mod tests {
                 .is_err()
         );
         assert_eq!(queue(&db, episode.id).await.unwrap().len(), 7);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn episode_creation_creates_two_guest_and_seven_founder_slots() {
+        let db = test_db().await;
+        let episode = create_episode_with_slots(&db, 2, "Slots", "")
+            .await
+            .unwrap();
+        assert_eq!(episode.1.len(), 9);
+        let guests: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM invitations WHERE episode_id=? AND kind='guest'")
+                .bind(episode.0.id.to_string())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let founders: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM invitations WHERE episode_id=? AND kind='founder'",
+        )
+        .bind(episode.0.id.to_string())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(guests.0, 2);
+        assert_eq!(founders.0, 7);
         db.close().await;
     }
 
