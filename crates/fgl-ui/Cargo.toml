@@ -1,0 +1,10 @@
+[package]
+name = "fgl-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[lib]
+crate-type = ["rlib"]
+[dependencies]
+serde.workspace = true

@@ -1,0 +1,367 @@
+use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use dashmap::DashMap;
+use moka::future::Cache;
+use rand::{Rng, distr::Alphanumeric};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub public_url: String,
+    pub admin_token: String,
+    pub data_dir: PathBuf,
+    pub database_url: String,
+    pub gpu_enabled: bool,
+    pub max_waiting_founders: i64,
+    pub recording_width: u32,
+    pub recording_height: u32,
+    pub recording_fps: u32,
+    pub session_ttl_hours: i64,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let data_dir = std::env::var("FGL_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("data"));
+        let database_url = std::env::var("FGL_DATABASE_URL").unwrap_or_else(|_| {
+            format!(
+                "sqlite://{}",
+                data_dir.join("database/fgl.sqlite").display()
+            )
+        });
+        Self {
+            host: std::env::var("FGL_HOST").unwrap_or_else(|_| "0.0.0.0".into()),
+            port: env_parse("FGL_PORT", 7777),
+            public_url: std::env::var("FGL_PUBLIC_URL")
+                .unwrap_or_else(|_| "https://record.bluelizard.sbs".into()),
+            admin_token: std::env::var("FGL_ADMIN_TOKEN").unwrap_or_default(),
+            data_dir,
+            database_url,
+            gpu_enabled: env_parse("FGL_GPU_ENABLED", true),
+            max_waiting_founders: env_parse("FGL_MAX_WAITING_FOUNDERS", 7),
+            recording_width: env_parse("FGL_RECORDING_WIDTH", 1920),
+            recording_height: env_parse("FGL_RECORDING_HEIGHT", 1080),
+            recording_fps: env_parse("FGL_RECORDING_FPS", 30),
+            session_ttl_hours: env_parse("FGL_SESSION_TTL", 12),
+        }
+    }
+    pub async fn prepare_dirs(&self) -> Result<()> {
+        for name in [
+            "database",
+            "episodes",
+            "recordings",
+            "presentations",
+            "backgrounds",
+            "thumbnails",
+            "transcripts",
+            "exports",
+            "clips",
+            "models",
+            "temporary",
+            "logs",
+        ] {
+            tokio::fs::create_dir_all(self.data_dir.join(name)).await?;
+        }
+        if std::env::var_os("FGL_DATABASE_URL").is_none() {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.data_dir.join("database/fgl.sqlite"))
+                .await?;
+        }
+        Ok(())
+    }
+}
+fn env_parse<T: std::str::FromStr>(key: &str, fallback: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(fallback)
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub db: SqlitePool,
+    pub cache: Cache<String, serde_json::Value>,
+    pub presence: Arc<DashMap<String, String>>,
+    pub events: broadcast::Sender<Event>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Event {
+    pub version: i64,
+    pub kind: String,
+    pub episode_id: Option<Uuid>,
+    pub payload: serde_json::Value,
+}
+
+pub async fn open_database(url: &str) -> Result<SqlitePool> {
+    let max_connections = if url.starts_with("sqlite::memory:") {
+        1
+    } else {
+        8
+    };
+    let pool = SqlitePoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(url)
+        .await
+        .context("open SQLite")?;
+    sqlx::query("PRAGMA journal_mode=WAL")
+        .execute(&pool)
+        .await?;
+    sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+    sqlx::query("PRAGMA busy_timeout=5000")
+        .execute(&pool)
+        .await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+async fn migrate(db: &SqlitePool) -> Result<()> {
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS episodes (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS invitations (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), kind TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, episode_id TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS queue_entries (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), name TEXT NOT NULL, startup TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', github TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, position INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(episode_id, position))",
+        "CREATE TABLE IF NOT EXISTS episode_events (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS storage_objects (id TEXT PRIMARY KEY, bucket TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, path TEXT NOT NULL, size INTEGER NOT NULL, checksum TEXT NOT NULL, mime TEXT NOT NULL, created_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS processing_jobs (id TEXT PRIMARY KEY, episode_id TEXT, kind TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_queue_episode_state_position ON queue_entries(episode_id, state, position)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)",
+    ] {
+        sqlx::query(sql).execute(db).await?;
+    }
+    Ok(())
+}
+pub fn hash_secret(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+pub fn secure_code() -> String {
+    rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(20)
+        .map(char::from)
+        .collect()
+}
+pub fn new_session() -> String {
+    Uuid::new_v4().to_string() + &secure_code()
+}
+pub fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+pub fn expiry(hours: i64) -> String {
+    (Utc::now() + Duration::hours(hours)).to_rfc3339()
+}
+pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|x| x.with_timezone(&Utc))
+}
+
+#[derive(Debug, Serialize)]
+pub struct Episode {
+    pub id: Uuid,
+    pub number: i64,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Debug, Serialize)]
+pub struct QueueEntry {
+    pub id: Uuid,
+    pub episode_id: Uuid,
+    pub name: String,
+    pub startup: String,
+    pub project: String,
+    pub description: String,
+    pub state: String,
+    pub position: i64,
+}
+pub async fn create_episode(
+    db: &SqlitePool,
+    number: i64,
+    title: &str,
+    description: &str,
+) -> Result<Episode> {
+    let id = Uuid::new_v4();
+    let t = now();
+    sqlx::query("INSERT INTO episodes (id,number,title,description,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").bind(id.to_string()).bind(number).bind(title).bind(description).bind("DRAFT").bind(&t).bind(&t).execute(db).await?;
+    Ok(Episode {
+        id,
+        number,
+        title: title.into(),
+        description: description.into(),
+        state: "DRAFT".into(),
+        created_at: t.clone(),
+        updated_at: t,
+    })
+}
+pub async fn create_invitation(
+    db: &SqlitePool,
+    episode_id: Uuid,
+    kind: &str,
+    ttl_hours: i64,
+) -> Result<String> {
+    let code = secure_code();
+    sqlx::query(
+        "INSERT INTO invitations (id,episode_id,kind,code_hash,expires_at) VALUES (?,?,?,?,?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(episode_id.to_string())
+    .bind(kind)
+    .bind(hash_secret(&code))
+    .bind(expiry(ttl_hours))
+    .execute(db)
+    .await?;
+    Ok(code)
+}
+pub async fn redeem_invitation(db: &SqlitePool, code: &str) -> Result<(Uuid, String)> {
+    let hash = hash_secret(code);
+    let row=sqlx::query_as::<_,(String,String,String,i64,i64)>("SELECT episode_id,kind,expires_at,uses,max_uses FROM invitations WHERE code_hash=? AND revoked=0").bind(&hash).fetch_optional(db).await?.context("invalid or expired invitation")?;
+    let (episode, kind, expires, uses, max) = row;
+    if uses >= max || parse_time(&expires).is_some_and(|t| t <= Utc::now()) {
+        anyhow::bail!("invalid or expired invitation")
+    }
+    sqlx::query("UPDATE invitations SET uses=uses+1 WHERE code_hash=? AND uses<max_uses")
+        .bind(hash)
+        .execute(db)
+        .await?;
+    Ok((Uuid::parse_str(&episode)?, kind))
+}
+pub async fn join_queue(
+    db: &SqlitePool,
+    episode_id: Uuid,
+    name: &str,
+    startup: &str,
+    project: &str,
+    max: i64,
+) -> Result<QueueEntry> {
+    let mut tx = db.begin().await?;
+    let count:(i64,)=sqlx::query_as("SELECT COUNT(*) FROM queue_entries WHERE episode_id=? AND state IN ('WAITING','INVITED','READY')").bind(episode_id.to_string()).fetch_one(&mut *tx).await?;
+    if count.0 >= max {
+        anyhow::bail!("waiting founder capacity reached")
+    }
+    let pos: (i64,) =
+        sqlx::query_as("SELECT COALESCE(MAX(position),-1)+1 FROM queue_entries WHERE episode_id=?")
+            .bind(episode_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+    let id = Uuid::new_v4();
+    let t = now();
+    sqlx::query("INSERT INTO queue_entries (id,episode_id,name,startup,project,state,position,created_at,updated_at) VALUES (?,?,?,?,?,'WAITING',?,?,?)").bind(id.to_string()).bind(episode_id.to_string()).bind(name).bind(startup).bind(project).bind(pos.0).bind(&t).bind(&t).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(QueueEntry {
+        id,
+        episode_id,
+        name: name.into(),
+        startup: startup.into(),
+        project: project.into(),
+        description: String::new(),
+        state: "WAITING".into(),
+        position: pos.0,
+    })
+}
+pub async fn queue(db: &SqlitePool, episode_id: Uuid) -> Result<Vec<QueueEntry>> {
+    Ok(sqlx::query_as::<_,(String,String,String,String,String,String,i64)>("SELECT id,episode_id,name,startup,project,state,position FROM queue_entries WHERE episode_id=? ORDER BY position").bind(episode_id.to_string()).fetch_all(db).await?.into_iter().map(|r|QueueEntry{id:Uuid::parse_str(&r.0).unwrap(),episode_id:Uuid::parse_str(&r.1).unwrap(),name:r.2,startup:r.3,project:r.4,description:String::new(),state:r.5,position:r.6}).collect())
+}
+
+pub struct Storage {
+    root: PathBuf,
+}
+impl Storage {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+        }
+    }
+    pub fn object_path(&self, bucket: &str, key: &str) -> Result<PathBuf> {
+        if bucket.is_empty()
+            || key.is_empty()
+            || key.contains("..")
+            || Path::new(key).is_absolute()
+            || key.contains('\\')
+        {
+            anyhow::bail!("invalid object key")
+        }
+        Ok(self.root.join(bucket).join(key))
+    }
+    pub async fn put(&self, bucket: &str, key: &str, data: &[u8]) -> Result<PathBuf> {
+        let path = self.object_path(bucket, key)?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp = path.with_extension("uploading");
+        tokio::fs::write(&tmp, data).await?;
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_db() -> SqlitePool {
+        open_database("sqlite::memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn invitation_is_single_use() {
+        let db = test_db().await;
+        let episode = create_episode(&db, 1, "Test", "").await.unwrap();
+        let code = create_invitation(&db, episode.id, "founder", 1)
+            .await
+            .unwrap();
+        assert_eq!(redeem_invitation(&db, &code).await.unwrap().1, "founder");
+        assert!(redeem_invitation(&db, &code).await.is_err());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn queue_capacity_is_enforced() {
+        let db = test_db().await;
+        let episode = create_episode(&db, 1, "Test", "").await.unwrap();
+        for i in 0..7 {
+            join_queue(
+                &db,
+                episode.id,
+                &format!("Founder {i}"),
+                "Startup",
+                "Project",
+                7,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(
+            join_queue(&db, episode.id, "Eighth", "Startup", "Project", 7)
+                .await
+                .is_err()
+        );
+        assert_eq!(queue(&db, episode.id).await.unwrap().len(), 7);
+        db.close().await;
+    }
+
+    #[test]
+    fn storage_rejects_traversal() {
+        let storage = Storage::new(std::env::temp_dir());
+        assert!(storage.object_path("recordings", "../secret").is_err());
+        assert!(storage.object_path("recordings", "nested\\secret").is_err());
+    }
+}

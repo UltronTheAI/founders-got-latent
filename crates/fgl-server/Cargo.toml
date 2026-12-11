@@ -1,0 +1,23 @@
+[package]
+name = "fgl-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+[[bin]]
+name = "fgl-server"
+path = "src/main.rs"
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+dashmap.workspace = true
+fgl-core = { path = "../fgl-core" }
+moka.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
