@@ -6,6 +6,7 @@ use fgl_ui::{Episode, Invitation};
 use gloo_net::http::Request;
 
 const STYLE: Asset = asset!("/assets/app.css");
+const FAVICON: Asset = asset!("/assets/favicon.svg");
 
 #[derive(Clone, Routable, Debug, PartialEq)]
 enum Route {
@@ -45,7 +46,7 @@ fn main() {
 
 #[component]
 fn App() -> Element {
-    rsx! { document::Link { rel: "stylesheet", href: STYLE } Router::<Route> {} }
+    rsx! { document::Title { "Founders Got Latent" } document::Link { rel: "icon", href: FAVICON } document::Link { rel: "stylesheet", href: STYLE } Router::<Route> {} }
 }
 
 #[component]
@@ -160,9 +161,63 @@ fn Admin() -> Element {
         .and_then(|list| list.first())
         .map(|episode| episode.title.clone())
         .unwrap_or_else(|| "No episode selected".into());
+    let profile = use_resource(|| async {
+        Request::get("/api/profile")
+            .credentials(web_sys::RequestCredentials::Include)
+            .send()
+            .await
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+    });
+    let diagnostics = use_resource(|| async {
+        Request::get("/api/diagnostics")
+            .credentials(web_sys::RequestCredentials::Include)
+            .send()
+            .await
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+    });
+    let host = profile
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| value["display_name"].as_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Not configured")
+        .to_string();
+    let gpu = diagnostics
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| value["nvidia"].as_bool())
+        .map(|available| {
+            if available {
+                "Available"
+            } else {
+                "Unavailable"
+            }
+        })
+        .unwrap_or("Checking");
+    let ffmpeg = diagnostics
+        .read()
+        .as_ref()
+        .and_then(|result| result.as_ref())
+        .and_then(|value| value["ffmpeg"].as_bool())
+        .map(|available| {
+            if available {
+                "Available"
+            } else {
+                "Unavailable"
+            }
+        })
+        .unwrap_or("Checking");
     rsx! { Page { title: "Overview", subtitle: "Your production system at a glance.",
-        div { class: "metrics", Metric { label: "Current episode", value: current } Metric { label: "Host", value: "Configured" } Metric { label: "GPU", value: "Runtime diagnostics" } Metric { label: "Disk", value: "Runtime diagnostics" } }
-        div { class: "panel-grid", Panel { title: "Episode queue", body: "Create an episode to begin managing invitations and the founder queue." } Panel { title: "System health", body: "SQLite and server readiness are checked by the backend." } }
+        div { class: "metrics", Metric { label: "Current episode", value: current } Metric { label: "Host", value: host } Metric { label: "GPU", value: gpu.to_string() } Metric { label: "FFmpeg", value: ffmpeg.to_string() } }
+        div { class: "panel-grid", Panel { title: "Episode queue", body: "Create an episode to begin managing invitations and the founder queue." } Panel { title: "System health", body: "SQLite readiness and media-tool availability are reported by the backend." } }
     } }
 }
 
@@ -240,7 +295,61 @@ fn Recordings() -> Element {
 }
 #[component]
 fn Settings() -> Element {
-    rsx! { Page { title: "Settings", subtitle: "Runtime configuration is controlled by the server environment." } }
+    let mut full_name = use_signal(String::new);
+    let mut display_name = use_signal(String::new);
+    let mut designation = use_signal(String::new);
+    let mut company = use_signal(String::new);
+    let mut mode = use_signal(|| "public".to_string());
+    let mut status = use_signal(|| None::<String>);
+    let load = use_resource(move || async move {
+        if let Ok(response) = Request::get("/api/profile")
+            .credentials(web_sys::RequestCredentials::Include)
+            .send()
+            .await
+            && let Ok(profile) = response.json::<serde_json::Value>().await
+        {
+            full_name.set(profile["full_name"].as_str().unwrap_or_default().into());
+            display_name.set(profile["display_name"].as_str().unwrap_or_default().into());
+            designation.set(profile["designation"].as_str().unwrap_or_default().into());
+            company.set(profile["company"].as_str().unwrap_or_default().into());
+        }
+    });
+    let save = move |_| {
+        let body = serde_json::json!({"full_name":full_name.read().clone(),"display_name":display_name.read().clone(),"designation":designation.read().clone(),"company":company.read().clone(),"biography":"","website":""});
+        spawn(async move {
+            let response = Request::put("/api/profile")
+                .credentials(web_sys::RequestCredentials::Include)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .unwrap()
+                .send()
+                .await;
+            status.set(Some(if response.as_ref().is_ok_and(|r| r.ok()) {
+                "Profile saved".into()
+            } else {
+                "Unable to save profile".into()
+            }));
+        });
+    };
+    let save_mode = move |_| {
+        let body = serde_json::json!({"invitation_url_mode":mode.read().clone()});
+        spawn(async move {
+            let response = Request::put("/api/settings")
+                .credentials(web_sys::RequestCredentials::Include)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .unwrap()
+                .send()
+                .await;
+            status.set(Some(if response.as_ref().is_ok_and(|r| r.ok()) {
+                "Settings saved".into()
+            } else {
+                "Unable to save settings".into()
+            }));
+        });
+    };
+    let _ = &load;
+    rsx! { Page { title: "Settings", subtitle: "Host profile and invitation behavior.", section { class: "panel form", h2 { "Host profile" } input { placeholder: "Full name", value: "{full_name}", oninput: move |e| full_name.set(e.value()) } input { placeholder: "Display name", value: "{display_name}", oninput: move |e| display_name.set(e.value()) } input { placeholder: "Designation", value: "{designation}", oninput: move |e| designation.set(e.value()) } input { placeholder: "Company", value: "{company}", oninput: move |e| company.set(e.value()) } button { onclick: save, "Save host profile" } h2 { "Invitation URL mode" } select { value: "{mode}", onchange: move |e| mode.set(e.value()), option { value: "public", "Public" } option { value: "lan", "LAN" } option { value: "local", "Local" } } button { onclick: save_mode, "Save URL mode" } if let Some(message)=status(){p{class:"status","{message}"}} } } }
 }
 #[component]
 fn Join(code: String) -> Element {

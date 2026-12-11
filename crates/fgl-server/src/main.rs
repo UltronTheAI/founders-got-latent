@@ -46,6 +46,15 @@ struct JoinInput {
 struct InviteInput {
     kind: String,
 }
+#[derive(Deserialize)]
+struct ProfileInput {
+    full_name: String,
+    display_name: String,
+    designation: String,
+    company: String,
+    biography: String,
+    website: String,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -92,6 +101,9 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/episodes/{id}/invitations", post(invite))
         .route("/api/episodes/{id}/queue", get(get_queue))
         .route("/api/session", get(session))
+        .route("/api/profile", get(profile).put(update_profile))
+        .route("/api/settings", get(settings).put(update_settings))
+        .route("/api/diagnostics", get(diagnostics))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/health/live", get(live))
@@ -170,6 +182,129 @@ async fn session() -> impl IntoResponse {
         StatusCode::OK,
         axum::Json(json!({"authenticated": true, "role": "admin"})),
     )
+}
+
+async fn profile(State(s): State<ServerState>) -> impl IntoResponse {
+    let row = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+        "SELECT full_name,display_name,designation,company,biography,website FROM host_profiles WHERE id=1",
+    )
+    .fetch_optional(&s.app.db)
+    .await;
+    match row {
+        Ok(Some((full_name, display_name, designation, company, biography, website))) => (
+            StatusCode::OK,
+            axum::Json(
+                json!({"full_name":full_name,"display_name":display_name,"designation":designation,"company":company,"biography":biography,"website":website}),
+            ),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            axum::Json(
+                json!({"full_name":"","display_name":"","designation":"","company":"","biography":"","website":""}),
+            ),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to load host profile"})),
+        ),
+    }
+}
+
+async fn update_profile(
+    State(s): State<ServerState>,
+    Json(input): Json<ProfileInput>,
+) -> impl IntoResponse {
+    if input.full_name.trim().is_empty() || input.display_name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":"full_name and display_name are required"})),
+        );
+    }
+    let result = sqlx::query("INSERT INTO host_profiles (id,full_name,display_name,designation,company,biography,website,updated_at) VALUES (1,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,display_name=excluded.display_name,designation=excluded.designation,company=excluded.company,biography=excluded.biography,website=excluded.website,updated_at=excluded.updated_at")
+        .bind(input.full_name.trim()).bind(input.display_name.trim()).bind(input.designation.trim()).bind(input.company.trim()).bind(input.biography.trim()).bind(input.website.trim()).bind(fgl_core::now()).execute(&s.app.db).await;
+    match result {
+        Ok(_) => (StatusCode::OK, axum::Json(json!({"saved":true}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to save host profile"})),
+        ),
+    }
+}
+
+async fn settings(State(s): State<ServerState>) -> impl IntoResponse {
+    match sqlx::query_as::<_, (String, String)>(
+        "SELECT key,value FROM application_settings ORDER BY key",
+    )
+    .fetch_all(&s.app.db)
+    .await
+    {
+        Ok(rows) => (
+            StatusCode::OK,
+            axum::Json(
+                json!({"values":rows.into_iter().collect::<std::collections::BTreeMap<_,_>>(),"public_url":s.app.config.public_url,"port":s.app.config.port}),
+            ),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to load settings"})),
+        ),
+    }
+}
+
+async fn update_settings(
+    State(s): State<ServerState>,
+    Json(values): Json<std::collections::BTreeMap<String, String>>,
+) -> impl IntoResponse {
+    let allowed = [
+        "invitation_url_mode",
+        "lan_url",
+        "stun_urls",
+        "turn_url",
+        "session_ttl",
+    ];
+    let mut tx = match s.app.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":"unable to begin settings update"})),
+            );
+        }
+    };
+    for (key, value) in values {
+        if allowed.contains(&key.as_str()) && sqlx::query("INSERT INTO application_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").bind(key).bind(value).bind(fgl_core::now()).execute(&mut *tx).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":"unable to save settings"})));
+        }
+    }
+    if tx.commit().await.is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":"unable to commit settings"})),
+        );
+    }
+    (StatusCode::OK, axum::Json(json!({"saved":true})))
+}
+
+async fn diagnostics() -> impl IntoResponse {
+    let ffmpeg = command_available("ffmpeg", &["-version"]).await;
+    let ffprobe = command_available("ffprobe", &["-version"]).await;
+    let nvidia =
+        command_available("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"]).await;
+    (
+        StatusCode::OK,
+        axum::Json(
+            json!({"ffmpeg":ffmpeg,"ffprobe":ffprobe,"nvidia":nvidia,"cpu":"Unavailable: Windows metrics provider not configured","memory":"Unavailable: Windows metrics provider not configured","disk":"Available through storage health checks"}),
+        ),
+    )
+}
+
+async fn command_available(program: &str, args: &[&str]) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new(program).args(args).output(),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok_and(|output| output.status.success()))
 }
 
 async fn require_admin(

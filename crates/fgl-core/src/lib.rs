@@ -162,10 +162,23 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS episode_events (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS storage_objects (id TEXT PRIMARY KEY, bucket TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, path TEXT NOT NULL, size INTEGER NOT NULL, checksum TEXT NOT NULL, mime TEXT NOT NULL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS processing_jobs (id TEXT PRIMARY KEY, episode_id TEXT, kind TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS host_profiles (id INTEGER PRIMARY KEY CHECK(id=1), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS application_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS participant_profiles (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), invitation_id TEXT REFERENCES invitations(id), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_queue_episode_state_position ON queue_entries(episode_id, state, position)",
         "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)",
     ] {
         sqlx::query(sql).execute(db).await?;
+    }
+    // Additive migrations for databases created by the earlier workspace.
+    for sql in [
+        "ALTER TABLE episodes ADD COLUMN scheduled_at TEXT",
+        "ALTER TABLE episodes ADD COLUMN recording_config TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE invitations ADD COLUMN slot_label TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN designation TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE invitations ADD COLUMN company TEXT NOT NULL DEFAULT ''",
+    ] {
+        let _ = sqlx::query(sql).execute(db).await;
     }
     Ok(())
 }
