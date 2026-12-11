@@ -73,13 +73,15 @@ impl Config {
         ] {
             tokio::fs::create_dir_all(self.data_dir.join(name)).await?;
         }
-        if std::env::var_os("FGL_DATABASE_URL").is_none() {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.data_dir.join("database/fgl.sqlite"))
-                .await?;
-        }
+        // SQLite does not create a database when a Windows-relative URI points
+        // through a not-yet-existing file. Create the default durable file
+        // before SQLx connects, including when FGL_DATABASE_URL is supplied by
+        // the checked-in .env.example.
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.data_dir.join("database/fgl.sqlite"))
+            .await?;
         Ok(())
     }
 }
