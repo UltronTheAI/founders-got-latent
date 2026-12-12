@@ -75,11 +75,22 @@ mod browser {
           const sharedVideo = stream?.getVideoTracks?.()[0];
           if (sharedVideo && stream !== baseStream) { sharedVideo.onended = () => { peers.forEach(({pc}) => pc.getSenders().forEach(sender => { const replacement = baseStream?.getTracks?.().find(t => t.kind === sender.track?.kind); if (replacement) sender.replaceTrack(replacement); })); state('screen-share', 'ended', ''); }; }
         },
+        restore: () => { peers.forEach(({pc}) => pc.getSenders().forEach(sender => { const replacement = baseStream?.getTracks?.().find(t => t.kind === sender.track?.kind); if (replacement) sender.replaceTrack(replacement); })); },
         restart: async (id) => { const item = peers.get(id); if (!item) return; await item.pc.restartIce(); },
         close: () => { peers.forEach(({pc}) => pc.close()); peers.clear(); }
       };
     }
     export function mesh_call(mesh, method, args) { return mesh[method](...(Array.isArray(args) ? args : [args])); }
+    export function set_remote_volume(volume) {
+      document.querySelectorAll('.remote-media').forEach((element) => { element.volume = Math.max(0, Math.min(1, Number(volume))); });
+    }
+    export function fullscreen_element(id) {
+      const element = document.getElementById(id);
+      if (!element) return false;
+      if (document.fullscreenElement) { document.exitFullscreen?.(); return true; }
+      element.requestFullscreen?.();
+      return true;
+    }
     "#)]
     extern "C" {
         fn mesh_create(
@@ -90,6 +101,8 @@ mod browser {
             state: &Function,
         ) -> JsValue;
         fn mesh_call(mesh: &JsValue, method: &str, args: &JsValue) -> JsValue;
+        fn set_remote_volume(volume: f64);
+        fn fullscreen_element(id: &str) -> bool;
     }
 
     pub struct RealtimeClient {
@@ -216,7 +229,11 @@ mod browser {
                     if let Ok(packet) = serde_json::from_str::<Value>(data) {
                         let event_name = packet[0].as_str().unwrap_or_default();
                         let payload = &packet[1];
-                        if event_name == "host.announcement" {
+                        if event_name == "participant.removed" {
+                            state_for_message(
+                                "The host removed this participant from the studio".into(),
+                            );
+                        } else if event_name == "host.announcement" {
                             state_for_message(format!(
                                 "Host announcement: {}",
                                 payload["message"].as_str().unwrap_or("(empty)")
@@ -293,6 +310,20 @@ mod browser {
                 let _ = mesh_call(mesh, "replace", &stream);
             }
         }
+
+        pub fn restore_base_stream(&self) {
+            if let Some(mesh) = self.mesh.borrow().as_ref() {
+                let _ = mesh_call(mesh, "restore", &JsValue::UNDEFINED);
+            }
+        }
+
+        pub fn set_remote_volume(&self, volume: f64) {
+            set_remote_volume(volume);
+        }
+
+        pub fn toggle_fullscreen(&self, element_id: &str) -> bool {
+            fullscreen_element(element_id)
+        }
     }
 }
 
@@ -316,6 +347,11 @@ impl RealtimeClient {
     }
     pub fn close(&self) {}
     pub fn replace_stream(&self, _stream: wasm_bindgen::JsValue) {}
+    pub fn restore_base_stream(&self) {}
+    pub fn set_remote_volume(&self, _volume: f64) {}
+    pub fn toggle_fullscreen(&self, _element_id: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

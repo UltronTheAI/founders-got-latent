@@ -37,6 +37,10 @@ This file records verified implementation state. It must be updated as features 
 - Phase 6 atomic admission: SQLite transactions and a partial unique active-founder index enforce at most one ON_STAGE/PRESENTING founder; concurrent admission is covered by an integration test.
 - Phase 6 host controls: authenticated queue transition, reorder, randomize and announcement endpoints are Socket.IO-broadcast to authorized waiting and stage rooms. The obsolete unauthenticated queue-insertion endpoint was removed; founder queue entries are created during authorized invitation redemption.
 - Phase 6 founder waiting UI: waiting founders can inspect their queue entry, send READY, leave the queue, use their pre-join media controls and receive authorized realtime status/announcement events. The studio exposes queue admission, reorder, randomize, return, recall and completion controls.
+- Phase 7 private studio interface: replaced the placeholder studio composition with a dark broadcast control room containing a responsive 16:9 presentation surface, live local/remote media area, host accenting, participant roster, episode metadata, queue controls and layout selection for discussion, screen-share and focused-speaker modes.
+- Phase 7 live controls: wired microphone/camera toggles, camera and microphone device switching, screen-share start/stop with sender restoration and track cleanup, remote participant volume, fullscreen preview, studio exit and honest media/signaling status reporting.
+- Phase 7 authorization: added the authenticated host participant-removal service and `participant.removed` signaling notification. Waiting-room participants remain isolated from the private stage room.
+- Phase 7 unavailable-feature handling: recording controls are not presented as operational; the studio explicitly explains that browser recording ingestion is not implemented. Background effects are visibly disabled until a segmentation model/service is configured.
 
 ## Last verified tests and builds
 
@@ -58,6 +62,7 @@ This file records verified implementation state. It must be updated as features 
 - Runtime smoke: release server started on `127.0.0.1:7777`; `/health/live` returned 200 and unauthenticated `/api/participant/ice` returned 401.
 - Phase 6 runtime smoke: release server started on `127.0.0.1:7777`; live/readiness returned 200, SPA refresh returned 200, and the protected queue API rejected unauthenticated access.
 - Phase 6 Chromium smoke: authenticated admin login, episode creation, episode detail navigation and verification of nine generated invitation slots succeeded against the running server. Screenshots were captured in the ignored `target/` validation area. This run used a manually WASM-bound bundle because `dx build` was blocked by unavailable dependency downloads.
+- Phase 7 Chromium smoke: authenticated browser navigation reached an episode-specific `/admin/studio/{id}` route and verified the private program-output composition, layout selector, fullscreen action, no-screen-share state and recording limitation. Headless Chromium correctly reported media capture unavailable; no fake camera or recording success was claimed. Screenshot captured in the ignored `target/phase7-studio.png` file.
 - `cargo xtask frontend`: currently blocked in this environment because the installed Dioxus CLI 0.7.11 detects the published workspace Dioxus 0.7.10 mismatch and its automatic `wasm-bindgen-cli` bootstrap cannot download the GitHub artifact. The updated UI WASM was nevertheless compiled with Cargo and manually bound with the already-installed `wasm-bindgen 0.2.130`; `cargo xtask validate-frontend` passed against that bundle.
 - Phase 4 browser media verification: not completed in this environment. The Playwright CLI package could not be launched because `npx` stalled while resolving the package, and the Dioxus CLI rebuild is blocked as above. No synthetic or fake media success was recorded.
 
@@ -65,6 +70,7 @@ This file records verified implementation state. It must be updated as features 
 
 - Participant profile image display inside participant rooms and final broadcast overlays.
 - Duplicate-tab ownership, automatic browser signaling reconnect/ICE restart UI, and multi-context queue admission/reconnect browser validation.
+- Real hardware studio validation with multiple connected participants, live remote tracks and screen-share reception.
 - Full camera/microphone device checks and browser media onboarding; participant session creation, cookie persistence and `/api/participant/session` reconnection validation are implemented.
 - Browser-level verification on real webcam/microphone hardware, including device switching, mute/camera toggles, speaker routing and cleanup after navigation.
 - Independent-browser WebRTC transmission, screen-share reception, disconnect/reconnect and TURN relay validation.

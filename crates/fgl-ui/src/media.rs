@@ -179,6 +179,42 @@ mod browser {
             Ok(())
         }
 
+        pub fn attach_external_preview(
+            &self,
+            element_id: &str,
+            stream: &JsValue,
+        ) -> Result<(), MediaError> {
+            let document = web_sys::window()
+                .and_then(|window| window.document())
+                .ok_or(MediaError::Unsupported)?;
+            let element = document
+                .get_element_by_id(element_id)
+                .ok_or_else(|| MediaError::Browser("Preview element is not mounted".into()))?
+                .dyn_into::<HtmlMediaElement>()
+                .map_err(|_| {
+                    MediaError::Browser("Preview element is not a video element".into())
+                })?;
+            element.set_autoplay(true);
+            element.set_muted(true);
+            element.set_src_object(Some(
+                &stream
+                    .clone()
+                    .dyn_into::<MediaStream>()
+                    .map_err(|_| MediaError::Browser("Invalid external media stream".into()))?,
+            ));
+            Ok(())
+        }
+
+        pub fn stop_external_stream(&self, stream: &JsValue) {
+            if let Ok(stream) = stream.clone().dyn_into::<MediaStream>() {
+                for value in stream.get_tracks().iter() {
+                    if let Ok(track) = value.dyn_into::<MediaStreamTrack>() {
+                        track.stop();
+                    }
+                }
+            }
+        }
+
         pub fn stream_value(&self) -> Option<JsValue> {
             self.inner.borrow().stream.clone().map(Into::into)
         }
@@ -367,6 +403,14 @@ impl MediaController {
     pub fn attach_preview(&self, _element_id: &str) -> Result<(), MediaError> {
         Err(MediaError::Unsupported)
     }
+    pub fn attach_external_preview(
+        &self,
+        _element_id: &str,
+        _stream: &wasm_bindgen::JsValue,
+    ) -> Result<(), MediaError> {
+        Err(MediaError::Unsupported)
+    }
+    pub fn stop_external_stream(&self, _stream: &wasm_bindgen::JsValue) {}
     pub fn stream_value(&self) -> Option<wasm_bindgen::JsValue> {
         None
     }

@@ -219,6 +219,10 @@ fn build_router(state: ServerState) -> Router {
             post(randomize_queue_handler),
         )
         .route("/api/episodes/{id}/queue/announce", post(announce_queue))
+        .route(
+            "/api/episodes/{id}/participants/{participant_id}/remove",
+            post(remove_participant),
+        )
         .route("/api/session", get(session))
         .route("/api/profile", get(profile).put(update_profile))
         .route(
@@ -1698,6 +1702,58 @@ async fn announce_queue(
             .await;
     }
     (StatusCode::OK, Json(json!({"sent":true}))).into_response()
+}
+
+async fn remove_participant(
+    Path((episode_id, participant_id)): Path<(String, String)>,
+    State(s): State<ServerState>,
+) -> Response {
+    let Ok(episode_id) = episode_id.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid episode id");
+    };
+    let Ok(participant_id) = participant_id.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid participant id");
+    };
+    let expires_at = now();
+    let result = sqlx::query(
+        "UPDATE sessions SET expires_at=? WHERE episode_id=? AND participant_id=? AND role != 'admin'",
+    )
+    .bind(&expires_at)
+    .bind(episode_id.to_string())
+    .bind(participant_id.to_string())
+    .execute(&s.app.db)
+    .await;
+    match result {
+        Ok(result) if result.rows_affected() > 0 => {
+            if let Some(io) = s.socket_io.get() {
+                for presence in s.app.presence.iter() {
+                    let Ok(metadata) = serde_json::from_str::<serde_json::Value>(presence.value())
+                    else {
+                        continue;
+                    };
+                    if metadata["episode_id"].as_str() == Some(episode_id.to_string().as_str())
+                        && metadata["participant_id"].as_str()
+                            == Some(participant_id.to_string().as_str())
+                    {
+                        let _ = io
+                            .to(presence.key().clone())
+                            .emit("participant.removed", &json!({"episode_id":episode_id}))
+                            .await;
+                    }
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"removed":true,"participant_id":participant_id})),
+            )
+                .into_response()
+        }
+        Ok(_) => auth_error(StatusCode::NOT_FOUND, "participant session not found"),
+        Err(_) => auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to remove participant",
+        ),
+    }
 }
 
 async fn participant_identity(

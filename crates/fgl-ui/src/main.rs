@@ -140,21 +140,34 @@ fn AdminLayout() -> Element {
             });
         }
     });
-    let logout = move |_| {
-        let nav = nav;
-        spawn(async move {
-            let _ = Request::post("/api/logout")
-                .credentials(web_sys::RequestCredentials::Include)
-                .send()
-                .await;
-            nav.push(Route::Login {});
-        });
+    let logout = {
+        let logout_nav = nav;
+        move |_| {
+            spawn(async move {
+                let _ = Request::post("/api/logout")
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+                logout_nav.push(Route::Login {});
+            });
+        }
+    };
+    let open_studio = {
+        let studio_nav = nav;
+        move |_| {
+            let selected = selected_episode();
+            if selected.is_empty() {
+                studio_nav.push(Route::Episodes {});
+            } else {
+                studio_nav.push(Route::Studio { id: selected });
+            }
+        }
     };
     rsx! {
         div { class: "app-shell",
             aside { class: "sidebar",
                 div { class: "brand", "FGL" }
-                nav { Link { to: Route::Admin {}, "Overview" } Link { to: Route::Episodes {}, "Episodes" } Link { to: Route::Invitations {}, "Invitations" } Link { to: Route::Studio { id: selected_episode() }, "Studio" } Link { to: Route::Recordings {}, "Recordings" } Link { to: Route::Settings {}, "Settings" } }
+                nav { Link { to: Route::Admin {}, "Overview" } Link { to: Route::Episodes {}, "Episodes" } Link { to: Route::Invitations {}, "Invitations" } button { class: "sidebar-link", onclick: open_studio, "Studio" } Link { to: Route::Recordings {}, "Recordings" } Link { to: Route::Settings {}, "Settings" } }
                 button { class: "sidebar-logout", onclick: logout, "Log out" }
             }
             section { class: "page", Outlet::<Route> {} }
@@ -576,7 +589,85 @@ fn EpisodeEditor(item: Episode) -> Element {
 
 #[component]
 fn Studio(id: String) -> Element {
-    rsx! { Page { title: "Studio", subtitle: "Episode {id}", RealtimePanel { episode_id: id.clone() }, QueuePanel { episode_id: id.clone() }, div { class: "studio-grid", div { class: "presentation", "Screen share region" } div { class: "participants", for role in ["Host", "Guest one", "Guest two", "Founder"] { div { class: "participant", "{role}" } } } } } }
+    let mut layout = use_signal(|| "discussion".to_owned());
+    let episode = use_resource({
+        let id = id.clone();
+        move || {
+            let id = id.clone();
+            async move { fetch_episode(&id).await }
+        }
+    });
+    let invitations = use_resource({
+        let id = id.clone();
+        move || {
+            let id = id.clone();
+            async move { fetch_invitations(&id).await }
+        }
+    });
+    let profile = use_resource(|| async {
+        let response = Request::get("/api/profile")
+            .credentials(web_sys::RequestCredentials::Include)
+            .send()
+            .await
+            .map_err(|_| "Unable to load host profile".to_owned())?;
+        if !response.ok() {
+            return Err(format!(
+                "Host profile request failed ({})",
+                response.status()
+            ));
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|_| "Invalid host profile response".to_owned())
+    });
+    let host_name = profile
+        .read()
+        .as_ref()
+        .and_then(|value| value.as_ref().ok())
+        .and_then(|value| {
+            value["display_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .or_else(|| value["full_name"].as_str())
+        })
+        .unwrap_or("Host")
+        .to_owned();
+    let participant_names = invitations
+        .read()
+        .as_ref()
+        .and_then(|value| value.as_ref().ok())
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.uses > 0)
+                .map(|item| {
+                    let designation = if item.designation.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", item.designation)
+                    };
+                    format!("{}{}", item.slot_label, designation)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let id_for_exit = id.clone();
+    rsx! {
+        Page { title: "Production studio", subtitle: "Private host control room · Episode {id}",
+            if episode.read().is_none() { p { class: "muted", "Loading episode configuration…" } }
+            if let Some(Err(error)) = episode.read().as_ref() { p { class: "error", "{error}" } }
+            section { class: "studio-toolbar panel",
+                div { class: "studio-toolbar-copy", p { class: "eyebrow", "FGL / LIVE CONTROL" }, h2 { "{host_name} is on air" }, p { class: "muted", if let Some(Ok(item)) = episode.read().as_ref() { "Episode {item.number}: {item.title}" } else { "Episode configuration unavailable" } } }
+                div { class: "actions", label { class: "compact-field", "Layout" select { value: "{layout}", onchange: move |event| layout.set(event.value()), option { value: "discussion", "Discussion" } option { value: "screen-share", "Screen share" } option { value: "focused-speaker", "Focused speaker" } } } Link { to: Route::EpisodeDetails { id: id_for_exit }, class: "button secondary", "Exit studio" } }
+            }
+            RealtimePanel { episode_id: id.clone(), layout: layout(), host_name: host_name.clone(), participant_names: participant_names.clone() }
+            div { class: "studio-bottom-grid",
+                QueuePanel { episode_id: id.clone() }
+                section { class: "panel studio-roster", h2 { "Participant roster" }, p { class: "muted", "Only admitted participants receive private studio media." }, div { class: "roster-list", div { class: "roster-item host-accent", strong { "{host_name}" }, span { "Host · authenticated" } } if participant_names.is_empty() { p { class: "muted", "No guest or founder has redeemed an invitation yet." } } for name in participant_names { div { class: "roster-item", strong { "{name}" }, span { "Invitation redeemed · connection is reported in the live panel" } } } } }
+            }
+        }
+    }
 }
 
 #[component]
@@ -1058,7 +1149,7 @@ fn Waiting(id: String) -> Element {
             async move { fetch_queue(&id).await }
         }
     });
-    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){ if let Some(Ok(items)) = queue.read().as_ref() { FounderWaitingPanel { episode_id: id.clone(), participant_id: value["participant_id"].as_str().unwrap_or_default().to_owned(), items: items.clone() } } RealtimePanel { episode_id: id.clone() }} } }
+    rsx! { Page { title: "Waiting room", subtitle: "Episode {id}", if session.read().is_none() { p { class: "muted", "Loading participant session…" } } if let Some(Err(message))=session.read().as_ref(){p{class:"error","{message}"}} if let Some(Ok(value))=session.read().as_ref(){ if let Some(Ok(items)) = queue.read().as_ref() { FounderWaitingPanel { episode_id: id.clone(), participant_id: value["participant_id"].as_str().unwrap_or_default().to_owned(), items: items.clone() } } RealtimePanel { episode_id: id.clone(), layout: "discussion".to_owned(), host_name: "Host".to_owned(), participant_names: Vec::new() }} } }
 }
 
 #[component]
@@ -1113,15 +1204,29 @@ fn FounderWaitingPanel(
 }
 #[component]
 fn Room(id: String) -> Element {
-    rsx! { Page { title: "Guest room", subtitle: "Episode {id}", section { class: "panel", h2 { "Guest participant" }, p { "Your invitation is accepted. The authorized mesh room is active." } } RealtimePanel { episode_id: id } } }
+    rsx! { Page { title: "Guest room", subtitle: "Episode {id}", section { class: "panel", h2 { "Guest participant" }, p { "Your invitation is accepted. The authorized mesh room is active." } } RealtimePanel { episode_id: id, layout: "discussion".to_owned(), host_name: "Host".to_owned(), participant_names: Vec::new() } } }
 }
 
 #[component]
-fn RealtimePanel(episode_id: String) -> Element {
+fn RealtimePanel(
+    episode_id: String,
+    layout: String,
+    host_name: String,
+    participant_names: Vec<String>,
+) -> Element {
     let controller = use_hook(MediaController::default);
     let client = use_hook(|| Rc::new(RefCell::new(None::<RealtimeClient>)));
     let mut status = use_signal(|| "Starting local media…".to_owned());
-    let sharing = use_signal(|| false);
+    let mut sharing = use_signal(|| false);
+    let mut camera_enabled = use_signal(|| true);
+    let mut microphone_enabled = use_signal(|| true);
+    let mut volume = use_signal(|| 1.0_f64);
+    let mut screen_stream = use_signal(|| None::<wasm_bindgen::JsValue>);
+    let mut devices = use_signal(Vec::<DeviceOption>::new);
+    let mut selected_camera = use_signal(|| media_pref("fgl_camera_device").unwrap_or_default());
+    let mut selected_microphone =
+        use_signal(|| media_pref("fgl_microphone_device").unwrap_or_default());
+    let mut busy = use_signal(|| true);
     use_drop({
         let controller = controller.clone();
         let client = client.clone();
@@ -1149,9 +1254,22 @@ fn RealtimePanel(episode_id: String) -> Element {
                 {
                     configure_ice(&value);
                 }
-                match loop_controller.start(None, None, 1280, 720).await {
+                let camera = selected_camera.read().clone();
+                let microphone = selected_microphone.read().clone();
+                match loop_controller
+                    .start(
+                        (!camera.is_empty()).then_some(camera.as_str()),
+                        (!microphone.is_empty()).then_some(microphone.as_str()),
+                        1920,
+                        1080,
+                    )
+                    .await
+                {
                     Ok(_) => {
                         let _ = loop_controller.attach_preview("fgl-local-media");
+                        if let Ok(list) = MediaController::enumerate_devices().await {
+                            devices.set(list);
+                        }
                         if let Some(stream) = loop_controller.stream_value() {
                             let status_cell = Rc::new(RefCell::new(status));
                             let state = {
@@ -1171,9 +1289,88 @@ fn RealtimePanel(episode_id: String) -> Element {
                     }
                     Err(message) => status.set(format!("Media unavailable: {message}")),
                 }
+                busy.set(false);
             });
         }
     });
+    use_drop({
+        let controller = controller.clone();
+        move || {
+            if let Some(stream) = screen_stream.read().as_ref() {
+                controller.stop_external_stream(stream);
+            }
+        }
+    });
+    let toggle_camera = {
+        let controller = controller.clone();
+        move |_| camera_enabled.set(controller.set_camera_enabled(!camera_enabled()))
+    };
+    let toggle_microphone = {
+        let controller = controller.clone();
+        move |_| microphone_enabled.set(controller.set_microphone_enabled(!microphone_enabled()))
+    };
+    let select_camera = {
+        let controller = controller.clone();
+        let client = client.clone();
+        move |event: Event<FormData>| {
+            let value = event.value();
+            selected_camera.set(value.clone());
+            persist_media_pref("fgl_camera_device", &value);
+            let microphone = selected_microphone.read().clone();
+            let controller = controller.clone();
+            let client = client.clone();
+            spawn(async move {
+                if controller
+                    .start(
+                        (!value.is_empty()).then_some(value.as_str()),
+                        (!microphone.is_empty()).then_some(microphone.as_str()),
+                        1920,
+                        1080,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let _ = controller.attach_preview("fgl-local-media");
+                    if let Some(stream) = controller.stream_value()
+                        && let Some(client) = client.borrow().as_ref()
+                    {
+                        client.replace_stream(stream);
+                    }
+                }
+            });
+        }
+    };
+    let select_microphone = {
+        let controller = controller.clone();
+        let client = client.clone();
+        move |event: Event<FormData>| {
+            let value = event.value();
+            selected_microphone.set(value.clone());
+            persist_media_pref("fgl_microphone_device", &value);
+            let camera = selected_camera.read().clone();
+            let controller = controller.clone();
+            let client = client.clone();
+            spawn(async move {
+                if controller
+                    .start(
+                        (!camera.is_empty()).then_some(camera.as_str()),
+                        (!value.is_empty()).then_some(value.as_str()),
+                        1920,
+                        1080,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let _ = controller.attach_preview("fgl-local-media");
+                    if let Some(stream) = controller.stream_value()
+                        && let Some(client) = client.borrow().as_ref()
+                    {
+                        client.replace_stream(stream);
+                    }
+                }
+            });
+        }
+    };
     let start_screen_share = {
         let controller = controller.clone();
         let client = client.clone();
@@ -1182,12 +1379,15 @@ fn RealtimePanel(episode_id: String) -> Element {
             let client = client.clone();
             let mut sharing = sharing;
             let mut status = status;
+            let mut screen_stream = screen_stream;
             spawn(async move {
                 match controller.screen_share().await {
                     Ok(stream) => {
+                        let _ = controller.attach_external_preview("fgl-screen-share", &stream);
                         if let Some(client) = client.borrow().as_ref() {
-                            client.replace_stream(stream);
+                            client.replace_stream(stream.clone());
                             sharing.set(true);
+                            screen_stream.set(Some(stream));
                             status.set(
                                 "Screen share active; browser stop controls are monitored".into(),
                             );
@@ -1198,7 +1398,66 @@ fn RealtimePanel(episode_id: String) -> Element {
             });
         }
     };
-    rsx! { section { class: "panel realtime-panel", h2 { "Live connection" }, video { id: "fgl-local-media", class: "device-preview", autoplay: true, muted: true, playsinline: true }, div { id: "fgl-remote-grid", class: "remote-grid" }, div { class: "actions", button { onclick: start_screen_share, if sharing() { "Screen sharing active" } else { "Share screen" } } }, p { class: "muted", "{status}" } } }
+    let stop_screen_share = {
+        let controller = controller.clone();
+        let client = client.clone();
+        move |_| {
+            if let Some(stream) = screen_stream.read().as_ref() {
+                controller.stop_external_stream(stream);
+            }
+            if let Some(client) = client.borrow().as_ref() {
+                client.restore_base_stream();
+            }
+            sharing.set(false);
+            screen_stream.set(None);
+            status.set("Screen sharing stopped".into());
+        }
+    };
+    let set_volume = {
+        let client = client.clone();
+        move |event: Event<FormData>| {
+            let next = event.value().parse::<f64>().unwrap_or(1.0).clamp(0.0, 1.0);
+            volume.set(next);
+            if let Some(client) = client.borrow().as_ref() {
+                client.set_remote_volume(next);
+            }
+        }
+    };
+    let fullscreen = {
+        let client = client.clone();
+        move |_| {
+            if let Some(client) = client.borrow().as_ref() {
+                let _ = client.toggle_fullscreen("fgl-broadcast-stage");
+            }
+        }
+    };
+    let cameras = devices
+        .read()
+        .iter()
+        .filter(|device| device.kind == "videoinput")
+        .cloned()
+        .collect::<Vec<_>>();
+    let microphones = devices
+        .read()
+        .iter()
+        .filter(|device| device.kind == "audioinput")
+        .cloned()
+        .collect::<Vec<_>>();
+    let microphone_label = if microphone_enabled() {
+        "Mic on"
+    } else {
+        "Muted"
+    };
+    rsx! {
+        section { class: "studio-stage panel", id: "fgl-broadcast-stage",
+            div { class: "studio-stage-header", div { p { class: "eyebrow", "PRIVATE PROGRAM OUTPUT" }, h2 { "Live production" }, p { class: "muted", "{layout} layout · {status}" } }, button { class: "secondary", onclick: fullscreen, "Fullscreen preview" } }
+            div { class: "broadcast-composition {layout}",
+                div { class: "screen-share-panel", video { id: "fgl-screen-share", autoplay: true, muted: true, playsinline: true }, if !sharing() { div { class: "screen-share-empty", span { "PRESENTATION" }, strong { "No screen share active" }, small { "Start screen sharing to place a presentation here." } } } }
+                div { class: "camera-grid", div { class: "camera-tile host-tile", video { id: "fgl-local-media", autoplay: true, muted: true, playsinline: true }, div { class: "tile-label", strong { "{host_name}" }, span { "Host · {microphone_label}" } } } div { id: "fgl-remote-grid", class: "camera-tile-grid", for name in participant_names.iter().take(3) { div { class: "camera-tile remote-placeholder", span { "{name}" }, small { "Waiting for media track" } } } } }
+            }
+            div { class: "studio-controls", div { class: "actions", button { onclick: toggle_microphone, if microphone_enabled() { "Mute microphone" } else { "Unmute microphone" } } button { onclick: toggle_camera, if camera_enabled() { "Turn camera off" } else { "Turn camera on" } } button { disabled: busy(), onclick: start_screen_share, if sharing() { "Screen share active" } else { "Start screen share" } } button { disabled: !sharing(), class: "secondary", onclick: stop_screen_share, "Stop screen share" } } div { class: "device-grid studio-device-grid", label { "Camera" select { value: "{selected_camera}", onchange: select_camera, option { value: "", "Default camera" } for device in cameras { option { value: "{device.id}", "{device.label}" } } } } label { "Microphone" select { value: "{selected_microphone}", onchange: select_microphone, option { value: "", "Default microphone" } for device in microphones { option { value: "{device.id}", "{device.label}" } } } } label { "Remote participant volume" input { r#type: "range", min: "0", max: "1", step: "0.05", value: "{volume}", oninput: set_volume } } label { "Background effects" select { disabled: true, option { "Unavailable until a segmentation model is configured" } } } } p { class: "muted", "Recording controls are disabled because browser recording ingestion is not implemented yet. This studio does not claim to record media." } }
+        }
+    }
 }
 #[component]
 fn NotFound(route: Vec<String>) -> Element {
