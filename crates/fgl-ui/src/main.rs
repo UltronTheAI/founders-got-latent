@@ -850,7 +850,50 @@ fn QueueRow(
 }
 #[component]
 fn Recordings() -> Element {
-    rsx! { Page { title: "Recordings", subtitle: "Raw and exported media will appear here." } }
+    let episode_id = selected_episode();
+    let jobs = use_resource({
+        let episode_id = episode_id.clone();
+        move || {
+            let episode_id = episode_id.clone();
+            async move { fetch_processing_jobs(&episode_id).await }
+        }
+    });
+    let models = use_resource(|| async {
+        let id = selected_episode();
+        fetch_processing_models(&id).await
+    });
+    rsx! { Page { title: "Recordings & processing", subtitle: "Original recordings remain unchanged. Local AI jobs report real availability and progress.",
+        if episode_id.is_empty() { section { class: "panel empty-state", h2 { "Select an episode first" }, p { class: "muted", "Choose an episode from the Episodes page before inspecting processing jobs." } } }
+        else {
+            section { class: "panel", h2 { "Local model availability" },
+                if models.read().is_none() { p { class: "muted", "Checking installed models and runtimes…" } }
+                if let Some(Err(error)) = models.read().as_ref() { p { class: "error", "{error}" } }
+                if let Some(Ok(value)) = models.read().as_ref() { p { class: "muted", "Whisper model: {value[\"whisper_model\"]} · executable: {value[\"whisper_executable\"]} · audio model: {value[\"audio_model\"]} · VAD: {value[\"vad_model\"]}" } p { class: "muted", "{value[\"note\"]}" } }
+            }
+            section { class: "panel", h2 { "Processing jobs" },
+                if jobs.read().is_none() { p { class: "muted", "Loading processing jobs…" } }
+                if let Some(Err(error)) = jobs.read().as_ref() { p { class: "error", "{error}" } }
+                if let Some(Ok(items)) = jobs.read().as_ref() {
+                    if items.as_array().is_none_or(Vec::is_empty) { p { class: "muted", "No local processing jobs have been queued." } }
+                    for item in items.as_array().cloned().unwrap_or_default() { ProcessingJobRow { item } }
+                }
+            }
+        }
+    } }
+}
+
+#[component]
+fn ProcessingJobRow(item: serde_json::Value) -> Element {
+    let id = item["id"].as_str().unwrap_or_default().to_owned();
+    let state = item["state"].as_str().unwrap_or("UNKNOWN").to_owned();
+    let cancel_id = id.clone();
+    let cancel = move |_| {
+        let cancel_id = cancel_id.clone();
+        spawn(async move {
+            let _ = cancel_processing_job(&cancel_id).await;
+        });
+    };
+    rsx! { article { class: "queue-row", div { h3 { "{item[\"kind\"]}" }, p { class: "muted", "{state} · resource {item[\"resource\"]} · attempt {item[\"attempts\"]}" }, progress { max: "1", value: "{item[\"progress\"]}" } if let Some(error) = item["error"].as_str() { p { class: "error", "{error}" } } }, div { class: "actions", if state == "PENDING" || state == "RUNNING" { button { class: "secondary", onclick: cancel, "Cancel job" } } } } }
 }
 #[component]
 fn Settings() -> Element {
@@ -1870,6 +1913,58 @@ async fn fetch_participant_session() -> Result<serde_json::Value, String> {
         .json()
         .await
         .map_err(|_| "The server returned invalid participant session data".to_string())
+}
+
+async fn fetch_processing_jobs(id: &str) -> Result<serde_json::Value, String> {
+    if id.is_empty() {
+        return Ok(serde_json::Value::Array(Vec::new()));
+    }
+    let response = Request::get(&format!("/api/episodes/{id}/processing/jobs"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the processing service".to_owned())?;
+    if !response.ok() {
+        return Err(format!(
+            "Processing jobs request failed ({})",
+            response.status()
+        ));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Invalid processing job response".to_owned())
+}
+
+async fn fetch_processing_models(id: &str) -> Result<serde_json::Value, String> {
+    if id.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let response = Request::get(&format!("/api/episodes/{id}/processing/models"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the model detection service".to_owned())?;
+    if !response.ok() {
+        return Err(format!("Model detection failed ({})", response.status()));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Invalid model availability response".to_owned())
+}
+
+async fn cancel_processing_job(id: &str) -> Result<(), String> {
+    let response = Request::post(&format!("/api/processing/jobs/{id}/cancel"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the processing service".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!("Job cancellation failed ({})", response.status()))
+    }
 }
 
 fn selected_episode() -> String {

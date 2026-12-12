@@ -37,6 +37,13 @@ pub struct Config {
     pub turn_url: Option<String>,
     pub turn_username: Option<String>,
     pub turn_credential: Option<String>,
+    pub max_gpu_jobs: usize,
+    pub max_cpu_jobs: usize,
+    pub whisper_model: PathBuf,
+    pub audio_model: PathBuf,
+    pub segmentation_model: PathBuf,
+    pub vad_model: PathBuf,
+    pub audio_tool: Option<String>,
 }
 
 impl Config {
@@ -79,6 +86,25 @@ impl Config {
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             turn_credential: std::env::var("FGL_TURN_CREDENTIAL")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            max_gpu_jobs: env_parse("FGL_MAX_GPU_JOBS", 1_usize).max(1),
+            max_cpu_jobs: env_parse("FGL_MAX_CPU_JOBS", 4_usize).max(1),
+            whisper_model: PathBuf::from(
+                std::env::var("FGL_WHISPER_MODEL")
+                    .unwrap_or_else(|_| "models/ggml-large-v3-turbo.bin".into()),
+            ),
+            audio_model: PathBuf::from(
+                std::env::var("FGL_AUDIO_MODEL").unwrap_or_else(|_| "models/audio".into()),
+            ),
+            segmentation_model: PathBuf::from(
+                std::env::var("FGL_SEGMENTATION_MODEL")
+                    .unwrap_or_else(|_| "models/segmentation.onnx".into()),
+            ),
+            vad_model: PathBuf::from(
+                std::env::var("FGL_VAD_MODEL").unwrap_or_else(|_| "models/silero_vad.onnx".into()),
+            ),
+            audio_tool: std::env::var("FGL_AUDIO_TOOL")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
         }
@@ -188,7 +214,9 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS queue_entries (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), name TEXT NOT NULL, startup TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', github TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, position INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(episode_id, position))",
         "CREATE TABLE IF NOT EXISTS episode_events (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS storage_objects (id TEXT PRIMARY KEY, bucket TEXT NOT NULL, object_key TEXT NOT NULL UNIQUE, path TEXT NOT NULL, size INTEGER NOT NULL, checksum TEXT NOT NULL, mime TEXT NOT NULL, created_at TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS processing_jobs (id TEXT PRIMARY KEY, episode_id TEXT, kind TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS processing_jobs (id TEXT PRIMARY KEY, episode_id TEXT, kind TEXT NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, input_ref TEXT NOT NULL DEFAULT '{}', output_ref TEXT, resource TEXT NOT NULL DEFAULT 'CPU', cancel_requested INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS transcripts (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), recording_session_id TEXT NOT NULL, track_id TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'auto', source_object_key TEXT NOT NULL, hinglish_object_key TEXT, srt_object_key TEXT, vtt_object_key TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_processing_jobs_state_created ON processing_jobs(state, created_at)",
         "CREATE TABLE IF NOT EXISTS host_profiles (id INTEGER PRIMARY KEY CHECK(id=1), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS application_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS participant_profiles (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), invitation_id TEXT REFERENCES invitations(id), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
@@ -217,6 +245,10 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
         "ALTER TABLE invitations ADD COLUMN project_name TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE invitations ADD COLUMN biography TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE invitations ADD COLUMN profile_object_key TEXT",
+        "ALTER TABLE processing_jobs ADD COLUMN input_ref TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE processing_jobs ADD COLUMN output_ref TEXT",
+        "ALTER TABLE processing_jobs ADD COLUMN resource TEXT NOT NULL DEFAULT 'CPU'",
+        "ALTER TABLE processing_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
     ] {
         let _ = sqlx::query(sql).execute(db).await;
     }

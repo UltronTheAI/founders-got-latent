@@ -38,6 +38,9 @@ use tower_http::{
 };
 use tracing::info;
 
+mod processing;
+use processing::{JobRequest, ProcessingScheduler};
+
 #[derive(Clone)]
 struct ServerState {
     app: AppState,
@@ -45,6 +48,7 @@ struct ServerState {
     invitation_key: Arc<[u8; 32]>,
     redemption_rate: Arc<dashmap::DashMap<String, Instant>>,
     socket_io: Arc<OnceLock<SocketIo>>,
+    processing: Arc<ProcessingScheduler>,
 }
 #[derive(Deserialize)]
 struct Login {
@@ -160,13 +164,20 @@ async fn main() -> anyhow::Result<()> {
         presence: Arc::new(dashmap::DashMap::new()),
         events,
     };
+    let processing = ProcessingScheduler::new(
+        app.db.clone(),
+        config.clone(),
+        Arc::new(Storage::new(&config.data_dir)),
+    );
     let state = ServerState {
         _storage: Arc::new(Storage::new(&config.data_dir)),
         invitation_key,
         redemption_rate: Arc::new(dashmap::DashMap::new()),
         app,
         socket_io: Arc::new(OnceLock::new()),
+        processing,
     };
+    state.processing.clone().start();
     let router = build_router(state);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     info!(%addr, "Founders Got Latent listening");
@@ -244,6 +255,20 @@ fn build_router(state: ServerState) -> Router {
         )
         .route("/api/settings", get(settings).put(update_settings))
         .route("/api/diagnostics", get(diagnostics))
+        .route(
+            "/api/episodes/{id}/processing/models",
+            get(processing_models),
+        )
+        .route(
+            "/api/episodes/{id}/processing/jobs",
+            get(list_processing_jobs).post(create_processing_job),
+        )
+        .route("/api/processing/jobs/{id}", get(processing_job_status))
+        .route(
+            "/api/processing/jobs/{id}/cancel",
+            post(cancel_processing_job),
+        )
+        .route("/api/transcripts/{id}", get(get_transcript))
         .route("/api/dashboard", get(dashboard))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
@@ -937,6 +962,85 @@ async fn diagnostics() -> impl IntoResponse {
             json!({"ffmpeg":ffmpeg,"ffprobe":ffprobe,"nvidia":nvidia,"cpu":"Unavailable: Windows metrics provider not configured","memory":"Unavailable: Windows metrics provider not configured","disk":"Available through storage health checks"}),
         ),
     )
+}
+
+async fn processing_models(
+    State(s): State<ServerState>,
+    Path(_episode_id): Path<String>,
+) -> Response {
+    (
+        StatusCode::OK,
+        Json(
+            serde_json::to_value(s.processing.models().await)
+                .unwrap_or_else(|_| json!({"error":"unable to inspect models"})),
+        ),
+    )
+        .into_response()
+}
+
+async fn create_processing_job(
+    State(s): State<ServerState>,
+    Path(episode_id): Path<String>,
+    Json(input): Json<JobRequest>,
+) -> Response {
+    match s.processing.enqueue(&episode_id, input).await {
+        Ok(id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"id":id,"state":"PENDING"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_processing_jobs(
+    State(s): State<ServerState>,
+    Path(episode_id): Path<String>,
+) -> Response {
+    let rows = sqlx::query_as::<_, (String, String, String, f64, i64, Option<String>, Option<String>, String, String)>(
+        "SELECT id,kind,state,progress,attempts,error,output_ref,resource,updated_at FROM processing_jobs WHERE episode_id=? ORDER BY created_at DESC",
+    )
+    .bind(&episode_id)
+    .fetch_all(&s.app.db)
+    .await;
+    match rows {
+        Ok(rows) => (StatusCode::OK, Json(rows.into_iter().map(|row| json!({"id":row.0,"kind":row.1,"state":row.2,"progress":row.3,"attempts":row.4,"error":row.5,"output_ref":row.6,"resource":row.7,"updated_at":row.8})).collect::<Vec<_>>())).into_response(),
+        Err(_) => auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to load processing jobs"),
+    }
+}
+
+async fn processing_job_status(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    let row = sqlx::query_as::<_, (String, String, String, f64, i64, Option<String>, Option<String>, String, i64, String)>(
+        "SELECT id,kind,state,progress,attempts,error,output_ref,resource,cancel_requested,updated_at FROM processing_jobs WHERE id=?",
+    ).bind(&id).fetch_optional(&s.app.db).await;
+    match row {
+        Ok(Some(row)) => (StatusCode::OK, Json(json!({"id":row.0,"kind":row.1,"state":row.2,"progress":row.3,"attempts":row.4,"error":row.5,"output_ref":row.6,"resource":row.7,"cancel_requested":row.8 != 0,"updated_at":row.9}))).into_response(),
+        Ok(None) => auth_error(StatusCode::NOT_FOUND, "processing job not found"),
+        Err(_) => auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to load processing job"),
+    }
+}
+
+async fn cancel_processing_job(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    match sqlx::query("UPDATE processing_jobs SET cancel_requested=1,updated_at=? WHERE id=? AND state IN ('PENDING','RUNNING')").bind(now()).bind(&id).execute(&s.app.db).await {
+        Ok(result) if result.rows_affected() == 1 => (StatusCode::ACCEPTED, Json(json!({"id":id,"cancel_requested":true}))).into_response(),
+        Ok(_) => auth_error(StatusCode::CONFLICT, "processing job is not cancellable"),
+        Err(_) => auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to cancel processing job"),
+    }
+}
+
+async fn get_transcript(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>, Option<String>, String)>(
+        "SELECT id,episode_id,track_id,language,hinglish_object_key,srt_object_key,vtt_object_key,state FROM transcripts WHERE id=?",
+    ).bind(&id).fetch_optional(&s.app.db).await;
+    match row {
+        Ok(Some(row)) => (StatusCode::OK, Json(json!({"id":row.0,"episode_id":row.1,"track_id":row.2,"language":row.3,"hinglish_object_key":row.4,"srt_object_key":row.5,"vtt_object_key":row.6,"state":row.7}))).into_response(),
+        Ok(None) => auth_error(StatusCode::NOT_FOUND, "transcript not found"),
+        Err(_) => auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to load transcript"),
+    }
 }
 
 async fn command_available(program: &str, args: &[&str]) -> bool {
@@ -2756,7 +2860,7 @@ mod tests {
         let db = open_database(&config.database_url).await.unwrap();
         let (events, _) = broadcast::channel(16);
         let app = AppState {
-            config: Arc::new(config),
+            config: Arc::new(config.clone()),
             db,
             cache: moka::future::Cache::builder().max_capacity(32).build(),
             presence: Arc::new(dashmap::DashMap::new()),
@@ -2769,6 +2873,11 @@ mod tests {
                 invitation_key: Arc::new([9_u8; 32]),
                 redemption_rate: Arc::new(dashmap::DashMap::new()),
                 socket_io: Arc::new(std::sync::OnceLock::new()),
+                processing: ProcessingScheduler::new(
+                    pool.clone(),
+                    Arc::new(config.clone()),
+                    Arc::new(Storage::new(std::env::temp_dir())),
+                ),
                 app,
             }),
             pool,
@@ -3267,5 +3376,119 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(duration.0, 0);
+    }
+
+    #[tokio::test]
+    async fn processing_jobs_are_authenticated_persistent_and_cancellable() {
+        let (router, _db) = test_router().await;
+        let unauthorized = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes/missing/processing/jobs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"segmentation"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"number":99,"title":"AI jobs"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(created.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let episode_id =
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["episode"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let queued = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/episodes/{episode_id}/processing/jobs"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"segmentation"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued.status(), StatusCode::ACCEPTED);
+        let queued_body = axum::body::to_bytes(queued.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let job_id = serde_json::from_slice::<serde_json::Value>(&queued_body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cancel = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/processing/jobs/{job_id}/cancel"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), StatusCode::ACCEPTED);
+        let status = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/processing/jobs/{job_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_body = axum::body::to_bytes(status.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&status_body).unwrap()["cancel_requested"],
+            true
+        );
     }
 }

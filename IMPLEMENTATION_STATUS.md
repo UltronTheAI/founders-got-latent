@@ -62,6 +62,27 @@ This file records verified implementation state. It must be updated as features 
 - FFmpeg and ffprobe are installed on this Windows host and NVIDIA reports an RTX 5050 Laptop GPU with 8151 MiB VRAM. NVENC operation has not yet been exercised by an FGL export.
 - A real multi-participant browser recording, screen-share capture, interrupted upload recovery and playable FGL-assembled output could not be validated in this environment: the available headless browser has no physical media devices, Playwright multi-context execution is unavailable, and the Dioxus CLI rebuild remains blocked by its version/download issue documented below. No synthetic browser result is presented as a real media success.
 
+## Phase 9: local AI media processing
+
+- Added a persistent bounded processing scheduler with configurable CPU and GPU semaphores. Defaults are four CPU workers and one heavy GPU worker; recording data is never modified in place.
+- Added protected processing APIs for model availability, enqueue, list, status, cancellation and transcript metadata. Jobs have durable input references, resource class, progress, attempts, retry state and cancellation flags.
+- Added local Whisper.cpp execution integration. The scheduler requires a real `whisper-cli`, `whisper-cpp` or installed whisper.cpp executable and a configured model file; missing dependencies produce failed jobs with actionable errors rather than fabricated transcripts.
+- Added WAV preparation through FFmpeg, timestamped Whisper JSON handling, editable transcript metadata, SRT/VTT generation and a separate deterministic Roman-script derivation stage. Original transcript output remains preserved.
+- Added verified external audio-enhancement integration for configured RNNoise/DeepFilterNet-compatible tools. The original audio remains untouched when the model or tool is unavailable or fails.
+- Added explicit VAD and segmentation availability reporting. Central Silero/ONNX execution is not claimed when the runtime is absent; browser-local segmentation remains opt-in.
+- Added a processing view to the Recordings page showing model availability, job state, resource class, progress, errors and cancellation.
+- Reworked `scripts/install-models.ps1` so downloads are opt-in and require caller-supplied URLs plus SHA-256 checksums.
+
+## Phase 9 verification
+
+- `cargo fmt --all`: passed.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
+- `cargo test --locked --workspace`: passed, 18 tests total (9 core, 9 server, including processing persistence/cancellation and caption derivative tests).
+- `cargo check --locked --workspace`: passed.
+- `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed.
+- Host detection found the RTX 5050 Laptop GPU (8151 MiB, driver 592.27), but no Whisper model, RNNoise/DeepFilterNet tool, Silero VAD model or segmentation model is installed.
+- `ffmpeg` and `ffprobe` resolve to WinGet links that return access denied on this host, so no actual Whisper/audio-enhancement benchmark or GPU inference benchmark can honestly be reported.
+
 ## Last verified tests and builds
 
 - `cargo test --locked --workspace`: 13 tests passed (9 core, 4 server), including invalid queue transitions and concurrent admission.
