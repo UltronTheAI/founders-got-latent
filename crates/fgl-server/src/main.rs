@@ -2,7 +2,8 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path, State},
-    http::{HeaderMap, StatusCode, Uri, header},
+    handler::Handler,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, get_service, post},
@@ -244,7 +245,7 @@ fn build_router(state: ServerState) -> Router {
         .route(
             "/api/invitations/{invitation_id}/picture",
             get(get_invitation_picture)
-                .post(upload_invitation_picture)
+                .post(upload_invitation_picture.layer(DefaultBodyLimit::max(5 * 1024 * 1024)))
                 .delete(delete_invitation_picture),
         )
         .route("/api/episodes/{id}/queue", get(get_queue))
@@ -275,7 +276,7 @@ fn build_router(state: ServerState) -> Router {
         .route(
             "/api/profile/picture",
             get(profile_picture)
-                .post(upload_profile_picture)
+                .post(upload_profile_picture.layer(DefaultBodyLimit::max(5 * 1024 * 1024)))
                 .delete(delete_profile_picture),
         )
         .route("/api/settings", get(settings).put(update_settings))
@@ -358,8 +359,12 @@ fn build_router(state: ServerState) -> Router {
             "/wasm",
             get_service(ServeDir::new(frontend_dir().join("wasm"))),
         )
-        .with_state(state)
+        .with_state(state.clone())
         .layer(socket_layer)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_origin_guard,
+        ))
         .layer(CorsLayer::new())
         .layer(TraceLayer::new_for_http())
         .fallback(frontend_fallback)
@@ -848,8 +853,41 @@ async fn upload_profile_picture(
         )
             .into_response();
     }
-    let key = format!("profiles/host-{}.{}", secure_code(), extension);
-    if s._storage.put("thumbnails", &key, &bytes).await.is_err() {
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(image) => image,
+        Err(_) => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(json!({"error":"image content could not be decoded"})),
+            )
+                .into_response();
+        }
+    };
+    if decoded.width() > 4096 || decoded.height() > 4096 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(json!({"error":"decoded image dimensions exceed 4096x4096"})),
+        )
+            .into_response();
+    }
+    let normalized = decoded.thumbnail(512, 512);
+    let mut normalized_bytes = Cursor::new(Vec::new());
+    if normalized
+        .write_to(&mut normalized_bytes, ImageFormat::Png)
+        .is_err()
+    {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            axum::Json(json!({"error":"image normalization failed"})),
+        )
+            .into_response();
+    }
+    let key = format!("profiles/host-{}.png", secure_code());
+    if s._storage
+        .put("thumbnails", &key, normalized_bytes.get_ref())
+        .await
+        .is_err()
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({"error":"unable to store profile image"})),
@@ -1523,6 +1561,41 @@ async fn require_admin(
         }
         _ => auth_error(StatusCode::UNAUTHORIZED, "authentication required"),
     }
+}
+
+async fn request_origin_guard(
+    State(s): State<ServerState>,
+    request: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Response {
+    if matches!(
+        request.method(),
+        &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
+    ) && let Some(origin) = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        let normalize = |value: &str| value.trim_end_matches('/').to_owned();
+        let mut allowed = vec![
+            normalize(&s.app.config.public_url),
+            normalize(&s.app.config.lan_url),
+            format!("http://localhost:{}", s.app.config.port),
+            format!("http://127.0.0.1:{}", s.app.config.port),
+        ];
+        if let Some(host) = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+        {
+            allowed.push(format!("http://{host}"));
+            allowed.push(format!("https://{host}"));
+        }
+        if !allowed.iter().any(|candidate| candidate == origin) {
+            return auth_error(StatusCode::FORBIDDEN, "request origin is not allowed");
+        }
+    }
+    next.run(request).await
 }
 
 fn auth_error(status: StatusCode, message: &'static str) -> Response {

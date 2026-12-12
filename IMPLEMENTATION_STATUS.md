@@ -112,6 +112,17 @@ This file records verified implementation state. It must be updated as features 
 - No real export speed, GPU utilization, file-size, synchronization or playback benchmark could be reported. FFmpeg/ffprobe on this host resolve to inaccessible WinGet links, and no complete multi-participant recording fixture is available.
 - Hardware detection did verify an NVIDIA GeForce RTX 5050 Laptop GPU with 8151 MiB reported VRAM and driver 592.27. NVENC selection remains runtime-gated on FFmpeg's encoder list; it was not validated because the local FFmpeg executable cannot start (`Access is denied`).
 
+## Phase 12: production readiness audit
+
+- Added explicit state-changing HTTP Origin validation for configured public, LAN and local origins.
+- Added route-level 5 MiB multipart limits for host and participant profile image uploads.
+- Host profile uploads now decode image content, enforce decoded dimensions, resize to a bounded thumbnail and normalize to PNG before storage.
+- Added `PRODUCTION_READINESS.md` with the evidence packet, security findings, resource observations, release gates and final decision.
+
+### Phase 12 decision
+
+- **NO-GO.** Rust compilation, static checks and persistence/authentication tests pass, but real multi-participant WebRTC, recording, AI processing, FFmpeg export, TURN/public HTTPS and 60-minute soak evidence remain unavailable or blocked in this environment. No production readiness claim is made from compilation alone.
+
 ## Last verified tests and builds
 
 - `cargo test --locked --workspace`: 19 tests passed (9 core, 10 server; UI and xtask crates currently have no unit tests), including versioned editing, render-job enqueueing, invalid queue transitions and concurrent admission.
