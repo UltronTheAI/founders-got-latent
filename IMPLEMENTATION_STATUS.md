@@ -2,6 +2,11 @@
 
 This file records verified implementation state. It must be updated as features change.
 
+## Documentation
+
+- Added a complete Markdown documentation set under `docs/` covering setup, architecture, configuration, security, episodes/invitations, WebRTC/media, recording/storage, AI processing, editing/rendering, operations, testing and production readiness.
+- Replaced the empty README with a project overview, startup commands, documentation index and an explicit statement of current production blockers.
+
 ## Completed and verified
 
 - Phase 1 build orchestration: `fgl-xtask`, `cargo start`, `cargo dev`, `cargo check-all` and `cargo xtask frontend` aliases/commands.
