@@ -137,6 +137,31 @@ struct RecordingTrackInput {
     kind: String,
     mime: String,
 }
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct TimelineDocument {
+    schema_version: u32,
+    transition_ms: u32,
+    default_layout: String,
+    tracks: Vec<serde_json::Value>,
+    events: Vec<serde_json::Value>,
+    captions: Vec<serde_json::Value>,
+    censorship: Vec<serde_json::Value>,
+    silence_suggestions: Vec<serde_json::Value>,
+}
+impl Default for TimelineDocument {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            transition_ms: 300,
+            default_layout: "discussion".into(),
+            tracks: Vec::new(),
+            events: Vec::new(),
+            captions: Vec::new(),
+            censorship: Vec::new(),
+            silence_suggestions: Vec::new(),
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -260,6 +285,10 @@ fn build_router(state: ServerState) -> Router {
             get(processing_models),
         )
         .route(
+            "/api/episodes/{id}/recordings",
+            get(list_recording_sessions),
+        )
+        .route(
             "/api/episodes/{id}/processing/jobs",
             get(list_processing_jobs).post(create_processing_job),
         )
@@ -269,6 +298,30 @@ fn build_router(state: ServerState) -> Router {
             post(cancel_processing_job),
         )
         .route("/api/transcripts/{id}", get(get_transcript))
+        .route(
+            "/api/recordings/{id}/editing/project",
+            get(get_or_create_editing_project).post(create_editing_project),
+        )
+        .route(
+            "/api/editing/projects/{id}",
+            get(get_editing_project).put(save_editing_project),
+        )
+        .route(
+            "/api/editing/projects/{id}/undo",
+            post(undo_editing_project),
+        )
+        .route(
+            "/api/editing/projects/{id}/redo",
+            post(redo_editing_project),
+        )
+        .route(
+            "/api/recordings/{id}/editing/auto",
+            post(generate_auto_edit),
+        )
+        .route(
+            "/api/editing/projects/{id}/render-instructions",
+            get(render_instructions),
+        )
         .route("/api/dashboard", get(dashboard))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
@@ -1041,6 +1094,345 @@ async fn get_transcript(State(s): State<ServerState>, Path(id): Path<String>) ->
         Ok(None) => auth_error(StatusCode::NOT_FOUND, "transcript not found"),
         Err(_) => auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to load transcript"),
     }
+}
+
+async fn recording_episode(s: &ServerState, recording_id: &str) -> Result<String, Response> {
+    sqlx::query_scalar("SELECT episode_id FROM recording_sessions WHERE id=?")
+        .bind(recording_id)
+        .fetch_optional(&s.app.db)
+        .await
+        .map_err(|_| {
+            auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to load recording",
+            )
+        })?
+        .ok_or_else(|| auth_error(StatusCode::NOT_FOUND, "recording not found"))
+}
+
+async fn get_or_create_editing_project(
+    State(s): State<ServerState>,
+    Path(recording_id): Path<String>,
+) -> Response {
+    let row = sqlx::query_as::<_, (String, String, String, i64, String, String, String)>(
+        "SELECT id,episode_id,name,current_version,timeline_json,created_at,updated_at FROM editing_projects WHERE recording_session_id=? ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&recording_id)
+    .fetch_optional(&s.app.db)
+    .await;
+    match row {
+        Ok(Some(row)) => editing_project_json(row).into_response(),
+        Ok(None) => auth_error(
+            StatusCode::NOT_FOUND,
+            "editing project not found; create one first",
+        ),
+        Err(_) => auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to load editing project",
+        ),
+    }
+}
+
+async fn create_editing_project(
+    State(s): State<ServerState>,
+    Path(recording_id): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let Ok(episode_id) = recording_episode(&s, &recording_id).await else {
+        return auth_error(StatusCode::NOT_FOUND, "recording not found");
+    };
+    let project_id = uuid::Uuid::new_v4().to_string();
+    let now = now();
+    let timeline =
+        serde_json::to_string(&TimelineDocument::default()).unwrap_or_else(|_| "{}".into());
+    let name = body
+        .and_then(|Json(value)| value["name"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "Untitled edit".into());
+    let mut tx = match s.app.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to begin editing project",
+            );
+        }
+    };
+    if sqlx::query("INSERT INTO editing_projects (id,episode_id,recording_session_id,name,current_version,timeline_json,created_at,updated_at) VALUES (?,?,?, ?,1,?,?,?)")
+        .bind(&project_id).bind(&episode_id).bind(&recording_id).bind(&name).bind(&timeline).bind(&now).bind(&now).execute(&mut *tx).await.is_err()
+        || sqlx::query("INSERT INTO editing_project_versions (id,project_id,version,timeline_json,created_at) VALUES (?,?,?,?,?)").bind(uuid::Uuid::new_v4().to_string()).bind(&project_id).bind(1_i64).bind(&timeline).bind(&now).execute(&mut *tx).await.is_err()
+        || tx.commit().await.is_err()
+    { return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to persist editing project"); }
+    (StatusCode::CREATED, Json(json!({"id":project_id,"episode_id":episode_id,"recording_session_id":recording_id,"name":name,"version":1,"timeline":serde_json::from_str::<serde_json::Value>(&timeline).unwrap_or_else(|_| json!({}))}))).into_response()
+}
+
+fn editing_project_json(
+    row: (String, String, String, i64, String, String, String),
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::OK,
+        Json(
+            json!({"id":row.0,"episode_id":row.1,"name":row.2,"version":row.3,"timeline":serde_json::from_str::<serde_json::Value>(&row.4).unwrap_or_else(|_| json!({})),"created_at":row.5,"updated_at":row.6}),
+        ),
+    )
+}
+
+async fn list_recording_sessions(
+    State(s): State<ServerState>,
+    Path(episode_id): Path<String>,
+) -> Response {
+    let rows = sqlx::query_as::<_, (String, String, String, i64, i64, String, String)>(
+        "SELECT id,state,started_at,duration_ms,uploaded_bytes,recovery_status,updated_at FROM recording_sessions WHERE episode_id=? ORDER BY created_at DESC",
+    )
+    .bind(&episode_id)
+    .fetch_all(&s.app.db)
+    .await;
+    match rows {
+        Ok(rows) => (StatusCode::OK, Json(rows.into_iter().map(|row| json!({"id":row.0,"state":row.1,"started_at":row.2,"duration_ms":row.3,"uploaded_bytes":row.4,"recovery_status":row.5,"updated_at":row.6})).collect::<Vec<_>>())).into_response(),
+        Err(_) => auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to load recording sessions"),
+    }
+}
+
+async fn get_editing_project(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    let row = sqlx::query_as::<_, (String, String, String, i64, String, String, String)>("SELECT id,episode_id,name,current_version,timeline_json,created_at,updated_at FROM editing_projects WHERE id=?").bind(&id).fetch_optional(&s.app.db).await;
+    match row {
+        Ok(Some(row)) => editing_project_json(row).into_response(),
+        Ok(None) => auth_error(StatusCode::NOT_FOUND, "editing project not found"),
+        Err(_) => auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to load editing project",
+        ),
+    }
+}
+
+async fn save_editing_project(
+    State(s): State<ServerState>,
+    Path(id): Path<String>,
+    Json(input): Json<serde_json::Value>,
+) -> Response {
+    let timeline: TimelineDocument =
+        match serde_json::from_value::<TimelineDocument>(input["timeline"].clone()) {
+            Ok(value) if value.transition_ms <= 2000 => value,
+            _ => return auth_error(StatusCode::BAD_REQUEST, "invalid timeline document"),
+        };
+    let text = match serde_json::to_string(&timeline) {
+        Ok(text) => text,
+        Err(_) => return auth_error(StatusCode::BAD_REQUEST, "timeline is not serializable"),
+    };
+    let now = now();
+    let mut tx = match s.app.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to begin editing save",
+            );
+        }
+    };
+    let current: Option<(i64,)> =
+        sqlx::query_as("SELECT current_version FROM editing_projects WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten();
+    let Some((version,)) = current else {
+        return auth_error(StatusCode::NOT_FOUND, "editing project not found");
+    };
+    let next = version + 1;
+    if sqlx::query("UPDATE editing_projects SET current_version=?,timeline_json=?,updated_at=? WHERE id=?").bind(next).bind(&text).bind(&now).bind(&id).execute(&mut *tx).await.is_err()
+        || sqlx::query("INSERT INTO editing_project_versions (id,project_id,version,timeline_json,created_at) VALUES (?,?,?,?,?)").bind(uuid::Uuid::new_v4().to_string()).bind(&id).bind(next).bind(&text).bind(&now).execute(&mut *tx).await.is_err()
+        || tx.commit().await.is_err()
+    { return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to save editing project"); }
+    (
+        StatusCode::OK,
+        Json(json!({"id":id,"version":next,"timeline":timeline})),
+    )
+        .into_response()
+}
+
+async fn move_editing_version(
+    State(s): State<ServerState>,
+    Path(id): Path<String>,
+    direction: i64,
+) -> Response {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT current_version,timeline_json FROM editing_projects WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&s.app.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((current, _)) = row else {
+        return auth_error(StatusCode::NOT_FOUND, "editing project not found");
+    };
+    let target = current + direction;
+    if target < 1 {
+        return auth_error(StatusCode::CONFLICT, "no earlier timeline version exists");
+    }
+    let timeline: Option<(String,)> = sqlx::query_as(
+        "SELECT timeline_json FROM editing_project_versions WHERE project_id=? AND version=?",
+    )
+    .bind(&id)
+    .bind(target)
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten();
+    let Some((timeline,)) = timeline else {
+        return auth_error(StatusCode::CONFLICT, "no timeline version exists");
+    };
+    sqlx::query(
+        "UPDATE editing_projects SET current_version=?,timeline_json=?,updated_at=? WHERE id=?",
+    )
+    .bind(target)
+    .bind(&timeline)
+    .bind(now())
+    .bind(&id)
+    .execute(&s.app.db)
+    .await
+    .ok();
+    (StatusCode::OK, Json(json!({"id":id,"version":target,"timeline":serde_json::from_str::<serde_json::Value>(&timeline).unwrap_or_else(|_| json!({}))}))).into_response()
+}
+async fn undo_editing_project(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    move_editing_version(State(s), Path(id), -1).await
+}
+async fn redo_editing_project(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    move_editing_version(State(s), Path(id), 1).await
+}
+
+async fn generate_auto_edit(
+    State(s): State<ServerState>,
+    Path(recording_id): Path<String>,
+) -> Response {
+    let episode_id = match recording_episode(&s, &recording_id).await {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    let rows = sqlx::query_as::<_, (String, String, String)>("SELECT track_id,source_object_key,language FROM transcripts WHERE recording_session_id=? AND state='COMPLETED' ORDER BY created_at").bind(&recording_id).fetch_all(&s.app.db).await.unwrap_or_default();
+    if rows.is_empty() {
+        return auth_error(
+            StatusCode::CONFLICT,
+            "automatic editing requires a completed transcript",
+        );
+    }
+    let mut timeline = TimelineDocument::default();
+    let mut segments = Vec::<(i64, i64, String, String)>::new();
+    for (track_id, path, _language) in rows {
+        let path = std::path::PathBuf::from(path);
+        if !path.starts_with(&s.app.config.data_dir) {
+            continue;
+        }
+        let Ok(text) = tokio::fs::read_to_string(path).await else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        for segment in value["transcription"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            let Some(from) =
+                parse_timestamp(segment["timestamps"]["from"].as_str().unwrap_or_default())
+            else {
+                continue;
+            };
+            let Some(to) =
+                parse_timestamp(segment["timestamps"]["to"].as_str().unwrap_or_default())
+            else {
+                continue;
+            };
+            let speech = segment["text"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if speech.is_empty() {
+                continue;
+            }
+            segments.push((from, to, track_id.clone(), speech.clone()));
+            timeline
+                .captions
+                .push(json!({"start_ms":from,"end_ms":to,"text":speech,"track_id":track_id}));
+            timeline.events.push(json!({"type":"speaker_focus","start_ms":from,"end_ms":to,"track_id":track_id,"layout":"focused-speaker","transition_ms":timeline.transition_ms}));
+            for word in speech.split_whitespace() {
+                if ["fuck", "shit", "damn", "bitch"].contains(&word.to_ascii_lowercase().as_str()) {
+                    timeline.censorship.push(json!({"start_ms":from,"end_ms":to,"text":word,"review":"pending","effect":"beep"}));
+                }
+            }
+        }
+    }
+    segments.sort_by_key(|segment| segment.0);
+    for pair in segments.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            timeline.events.push(json!({"type":"overlap","start_ms":pair[1].0,"end_ms":pair[0].1,"tracks":[pair[0].2,pair[1].2]}));
+        }
+        if pair[1].0 - pair[0].1 > 1500 {
+            timeline.silence_suggestions.push(json!({"start_ms":pair[0].1,"end_ms":pair[1].0,"review":"pending","reason":"long silence"}));
+        }
+    }
+    timeline
+        .events
+        .sort_by_key(|event| event["start_ms"].as_i64().unwrap_or_default());
+    let request = json!({"name":"Automatic edit","timeline":timeline});
+    let existing = sqlx::query_scalar::<_, String>("SELECT id FROM editing_projects WHERE recording_session_id=? ORDER BY updated_at DESC LIMIT 1").bind(&recording_id).fetch_optional(&s.app.db).await.ok().flatten();
+    let project_id = if let Some(id) = existing {
+        id
+    } else {
+        let created = create_editing_project(
+            State(s.clone()),
+            Path(recording_id.clone()),
+            Some(Json(json!({"name":"Automatic edit"}))),
+        )
+        .await;
+        if created.status() != StatusCode::CREATED {
+            return created;
+        }
+        let body = axum::body::to_bytes(created.into_body(), 128 * 1024)
+            .await
+            .unwrap_or_default();
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let saved = save_editing_project(State(s), Path(project_id), Json(request)).await;
+    let _ = episode_id;
+    saved
+}
+
+fn parse_timestamp(value: &str) -> Option<i64> {
+    let parts: Vec<_> = value.split([':', ',']).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(
+        parts[0].parse::<i64>().ok()? * 3_600_000
+            + parts[1].parse::<i64>().ok()? * 60_000
+            + parts[2].parse::<i64>().ok()? * 1_000
+            + parts[3].parse::<i64>().ok()?,
+    )
+}
+
+async fn render_instructions(State(s): State<ServerState>, Path(id): Path<String>) -> Response {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT timeline_json FROM editing_projects WHERE id=?")
+            .bind(&id)
+            .fetch_optional(&s.app.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((timeline,)) = row else {
+        return auth_error(StatusCode::NOT_FOUND, "editing project not found");
+    };
+    let Ok(document) = serde_json::from_str::<TimelineDocument>(&timeline) else {
+        return auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "timeline document is invalid",
+        );
+    };
+    (StatusCode::OK, Json(json!({"project_id":id,"source_policy":"read-only raw tracks","transition_ms":document.transition_ms,"default_layout":document.default_layout,"events":document.events,"captions":document.captions,"censorship":document.censorship,"silence_suggestions":document.silence_suggestions,"rendering":"deterministic instructions only; final rendering remains a separate validated job"}))).into_response()
 }
 
 async fn command_available(program: &str, args: &[&str]) -> bool {
@@ -3490,5 +3882,166 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&status_body).unwrap()["cancel_requested"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn editing_timeline_is_versioned_non_destructive_and_renderable() {
+        let (router, _db) = test_router().await;
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"number":100,"title":"Editing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(created.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let episode_id =
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["episode"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let started = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/episodes/{episode_id}/recordings/start"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(started.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let recording_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let project = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/recordings/{recording_id}/editing/project"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Episode edit"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(project.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(project.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let project_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let timeline = json!({"schema_version":1,"transition_ms":320,"default_layout":"discussion","tracks":[{"track_id":"host","visible":true,"volume":1.0}],"events":[{"type":"speaker_focus","start_ms":0,"end_ms":1000,"track_id":"host","layout":"focused-speaker","transition_ms":320}],"captions":[],"censorship":[],"silence_suggestions":[]});
+        let saved = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/editing/projects/{project_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"timeline":timeline}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let rendered = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/editing/projects/{project_id}/render-instructions"
+                    ))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(rendered.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["transition_ms"],
+            320
+        );
+        let undone = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/editing/projects/{project_id}/undo"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undone.status(), StatusCode::OK);
+        let redone = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/editing/projects/{project_id}/redo"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redone.status(), StatusCode::OK);
+        let unauthorized = router
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/editing/projects/{project_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     }
 }

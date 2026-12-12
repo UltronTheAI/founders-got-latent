@@ -851,6 +851,14 @@ fn QueueRow(
 #[component]
 fn Recordings() -> Element {
     let episode_id = selected_episode();
+    let mut selected_recording = use_signal(String::new);
+    let recordings = use_resource({
+        let episode_id = episode_id.clone();
+        move || {
+            let episode_id = episode_id.clone();
+            async move { fetch_recording_sessions(&episode_id).await }
+        }
+    });
     let jobs = use_resource({
         let episode_id = episode_id.clone();
         move || {
@@ -865,6 +873,15 @@ fn Recordings() -> Element {
     rsx! { Page { title: "Recordings & processing", subtitle: "Original recordings remain unchanged. Local AI jobs report real availability and progress.",
         if episode_id.is_empty() { section { class: "panel empty-state", h2 { "Select an episode first" }, p { class: "muted", "Choose an episode from the Episodes page before inspecting processing jobs." } } }
         else {
+            section { class: "panel", h2 { "Recorded sessions" },
+                if recordings.read().is_none() { p { class: "muted", "Loading recording sessions…" } }
+                if let Some(Err(error)) = recordings.read().as_ref() { p { class: "error", "{error}" } }
+                if let Some(Ok(items)) = recordings.read().as_ref() {
+                    if items.as_array().is_none_or(Vec::is_empty) { p { class: "muted", "No durable recording sessions exist for this episode." } }
+                    for item in items.as_array().cloned().unwrap_or_default() { article { class: "queue-row", div { h3 { "Session {item[\"id\"]}" }, p { class: "muted", "{item[\"state\"]} · {item[\"duration_ms\"]} ms · {item[\"uploaded_bytes\"]} bytes · {item[\"recovery_status\"]}" } }, button { onclick: { let id = item["id"].as_str().unwrap_or_default().to_owned(); move |_| selected_recording.set(id.clone()) }, "Open editor" } } }
+                }
+            }
+            if !selected_recording.read().is_empty() { EditingPanel { recording_id: selected_recording.read().clone() } }
             section { class: "panel", h2 { "Local model availability" },
                 if models.read().is_none() { p { class: "muted", "Checking installed models and runtimes…" } }
                 if let Some(Err(error)) = models.read().as_ref() { p { class: "error", "{error}" } }
@@ -895,6 +912,202 @@ fn ProcessingJobRow(item: serde_json::Value) -> Element {
     };
     rsx! { article { class: "queue-row", div { h3 { "{item[\"kind\"]}" }, p { class: "muted", "{state} · resource {item[\"resource\"]} · attempt {item[\"attempts\"]}" }, progress { max: "1", value: "{item[\"progress\"]}" } if let Some(error) = item["error"].as_str() { p { class: "error", "{error}" } } }, div { class: "actions", if state == "PENDING" || state == "RUNNING" { button { class: "secondary", onclick: cancel, "Cancel job" } } } } }
 }
+
+/*
+/*
+#[component]
+fn EditingPanel(recording_id: String) -> Element {
+    let mut project = use_signal(|| None::<Result<serde_json::Value, String>>);
+    let mut timeline = use_signal(|| serde_json::json!({}));
+    let mut transition_ms = use_signal(|| 300_i64);
+    let mut playhead = use_signal(|| 0_i64);
+    let mut status = use_signal(|| None::<String>);
+    let load = {
+        let recording_id = recording_id.clone();
+        move || {
+            let recording_id = recording_id.clone();
+            spawn(async move {
+                project.set(Some(fetch_editing_project(&recording_id).await));
+                if let Some(Ok(value)) = project.read().as_ref() {
+                    timeline.set(value["timeline"].clone());
+                    transition_ms.set(value["timeline"]["transition_ms"].as_i64().unwrap_or(300));
+                }
+            });
+        }
+    };
+    use_effect({ let load = load.clone(); move || load() });
+    let save = {
+        let project = project;
+        let timeline = timeline.clone();
+        let transition_ms = transition_ms.clone();
+        let mut status = status;
+        move |_| {
+            let Some(Ok(value)) = project.read().as_ref() else { return; };
+            let project_id = value["id"].as_str().unwrap_or_default().to_owned();
+            let mut document = timeline.read().clone();
+            document["transition_ms"] = serde_json::json!(transition_ms());
+            timeline.set(document.clone());
+            spawn(async move {
+                match save_editing_project_request(&project_id, document).await {
+                    Ok(_) => status.set(Some("Editing project saved as a new version".into())),
+                    Err(error) => status.set(Some(error)),
+                }
+            });
+        }
+    };
+    let action = |name: &'static str| {
+        let project = project.clone(); let recording_id = recording_id.clone(); let mut status = status;
+        move |_| { let project = project.clone(); let recording_id = recording_id.clone(); spawn(async move { let result = match name { "auto" => generate_auto_edit_request(&recording_id).await, "undo" | "redo" => { let id = project.read().as_ref().and_then(|v| v.as_ref().ok()).and_then(|v| v["id"].as_str()).unwrap_or_default().to_owned(); move_edit_request(&id, name).await }, _ => Ok(()) }; status.set(Some(result.map(|_| format!("{name} applied")).unwrap_or_else(|error| error))); project.set(Some(fetch_editing_project(&recording_id).await)); }); }
+    };
+    let toggle_track = |index: usize| {
+        let mut document = timeline.read().clone();
+        if let Some(track) = document["tracks"].as_array_mut().and_then(|tracks| tracks.get_mut(index)) { let visible = track["visible"].as_bool().unwrap_or(true); track["visible"] = serde_json::json!(!visible); }
+        timeline.set(document);
+    };
+    rsx! { section { class: "panel editor-panel", h2 { "Non-destructive editor" }, p { class: "muted", "Recording {recording_id}. Raw tracks are read-only; edits are stored as versioned timeline instructions." },
+        if project.read().is_none() { p { class: "muted", "Loading editing project…" } }
+        if let Some(Err(_)) = project.read().as_ref() { button { onclick: move |_| { let recording_id = recording_id.clone(); spawn(async move { let _ = create_editing_project_request(&recording_id).await; }); }, "Create editing project" } }
+        if let Some(Ok(value)) = project.read().as_ref() { div { class: "editor-toolbar", button { onclick: action("auto"), "Generate automatic edit" } button { onclick: action("undo"), "Undo" } button { onclick: action("redo"), "Redo" } button { onclick: save, "Save version" } label { "Transition " input { r#type: "range", min: "250", max: "350", value: "{transition_ms}", oninput: move |event| transition_ms.set(event.value().parse().unwrap_or(300)) } span { class: "mono", "{transition_ms} ms" } } } div { class: "editor-preview", div { class: "preview-placeholder", h3 { "Preview at {playhead} ms" }, p { class: "muted", "Preview follows the deterministic layout and caption events below." } } input { r#type: "range", min: "0", max: "3600000", value: "{playhead}", oninput: move |event| playhead.set(event.value().parse().unwrap_or(0)) } } div { class: "editor-tracks", h3 { "Tracks" }, for (index, track) in timeline.read()["tracks"].as_array().cloned().unwrap_or_default().iter().enumerate() { div { class: "queue-row", span { class: "mono", "{track[\"track_id\"]}" }, span { "visible: {track[\"visible\"]} · volume: {track[\"volume\"]}" }, button { onclick: move |_| toggle_track(index), "Toggle visibility" } } } } p { class: "muted", "Events: {value[\"timeline\"][\"events\"].as_array().map_or(0, Vec::len)} · captions: {value[\"timeline\"][\"captions\"].as_array().map_or(0, Vec::len)} · review markers: {value[\"timeline\"][\"censorship\"].as_array().map_or(0, Vec::len)}" } }
+        }
+        if let Some(message) = status() { p { class: "status", "{message}" } }
+    } }
+}
+}
+*/
+
+#[component]
+fn EditingPanel(recording_id: String) -> Element {
+    let mut status = use_signal(|| None::<String>);
+    let mut transition = use_signal(|| 300_i64);
+    let mut playhead = use_signal(|| 0_i64);
+    let project = use_resource({
+        let recording_id = recording_id.clone();
+        move || { let recording_id = recording_id.clone(); async move { fetch_editing_project(&recording_id).await } }
+    });
+    let mut transition_ms = use_signal(|| 300_i64);
+    let mut playhead = use_signal(|| 0_i64);
+    let project = use_resource({
+        let recording_id = recording_id.clone();
+        move || {
+            let recording_id = recording_id.clone();
+            async move { fetch_editing_project(&recording_id).await }
+        }
+    });
+    let create = {
+        let recording_id = recording_id.clone();
+        move |_| { let recording_id = recording_id.clone(); spawn(async move { status.set(Some(create_editing_project_request(&recording_id).await.unwrap_or_else(|error| error))); }); }
+    };
+    let save = {
+        let project = project;
+        let mut status = status;
+        move |_| {
+            let Some(Ok(value)) = project.read().as_ref() else { return; };
+            let id = value["id"].as_str().unwrap_or_default().to_owned();
+            let mut timeline = value["timeline"].clone();
+            timeline["transition_ms"] = serde_json::json!(transition_ms());
+            spawn(async move { status.set(Some(save_editing_project_request(&id, timeline).await.unwrap_or_else(|error| error))); });
+        }
+    };
+    let action = |kind: &'static str| {
+        let project = project.clone(); let recording_id = recording_id.clone(); let mut status = status;
+        move |_| { let id = project.read().as_ref().and_then(|value| value.as_ref().ok()).and_then(|value| value["id"].as_str()).unwrap_or_default().to_owned(); let recording_id = recording_id.clone(); spawn(async move { let result = if kind == "auto" { generate_auto_edit_request(&recording_id).await } else { move_edit_request(&id, kind).await }; status.set(Some(result.unwrap_or_else(|error| error))); }); }
+    };
+    rsx! { section { class: "panel editor-panel", h2 { "Non-destructive editor" }, p { class: "muted", "Recording {recording_id}. Raw tracks remain unchanged." },
+        if project.read().is_none() { p { class: "muted", "Loading editing project…" } }
+        if let Some(Err(_)) = project.read().as_ref() { button { onclick: create, "Create editing project" } }
+        if let Some(Ok(value)) = project.read().as_ref() { div { class: "editor-toolbar", button { onclick: action("auto"), "Generate automatic edit" }, button { onclick: action("undo"), "Undo" }, button { onclick: action("redo"), "Redo" }, button { onclick: save, "Save version" }, label { "Transition " input { r#type: "range", min: "250", max: "350", value: "{transition_ms}", oninput: move |event| transition_ms.set(event.value().parse().unwrap_or(300)) } span { class: "mono", "{transition_ms} ms" } } }, div { class: "editor-preview", h3 { "Preview at {playhead} ms" }, input { r#type: "range", min: "0", max: "3600000", value: "{playhead}", oninput: move |event| playhead.set(event.value().parse().unwrap_or(0)) } }, p { class: "muted", "Events: {value[\"timeline\"][\"events\"].as_array().map_or(0, Vec::len)} · captions: {value[\"timeline\"][\"captions\"].as_array().map_or(0, Vec::len)} · review markers: {value[\"timeline\"][\"censorship\"].as_array().map_or(0, Vec::len)}" } } }
+        if let Some(message) = status() { p { class: "status", "{message}" } }
+    } }
+}
+
+}
+*/
+
+#[component]
+fn EditingPanel(recording_id: String) -> Element {
+    let mut status = use_signal(|| None::<String>);
+    let mut transition = use_signal(|| 300_i64);
+    let mut playhead = use_signal(|| 0_i64);
+    let project = use_resource({
+        let recording_id = recording_id.clone();
+        move || {
+            let recording_id = recording_id.clone();
+            async move { fetch_editing_project(&recording_id).await }
+        }
+    });
+    let create = {
+        let recording_id = recording_id.clone();
+        move |_| {
+            let recording_id = recording_id.clone();
+            spawn(async move {
+                status.set(Some(
+                    create_editing_project_request(&recording_id)
+                        .await
+                        .map(|_| "Editing project created".to_owned())
+                        .unwrap_or_else(|error| error),
+                ));
+            });
+        }
+    };
+    let edit_action = |kind: &'static str| {
+        let recording_id = recording_id.clone();
+        let mut status = status;
+        move |_| {
+            let recording_id = recording_id.clone();
+            spawn(async move {
+                let result = if kind == "auto" {
+                    generate_auto_edit_request(&recording_id).await
+                } else {
+                    let id = project
+                        .read()
+                        .as_ref()
+                        .and_then(|value| value.as_ref().ok())
+                        .and_then(|value| value["id"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    move_edit_request(&id, kind).await
+                };
+                status.set(Some(
+                    result
+                        .map(|_| format!("{kind} applied"))
+                        .unwrap_or_else(|error| error),
+                ));
+            });
+        }
+    };
+    let save = {
+        let mut status = status;
+        move |_| {
+            let Some(value) = project
+                .read()
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .cloned()
+            else {
+                return;
+            };
+            let id = value["id"].as_str().unwrap_or_default().to_owned();
+            let mut timeline = value["timeline"].clone();
+            timeline["transition_ms"] = serde_json::json!(transition());
+            spawn(async move {
+                status.set(Some(
+                    save_editing_project_request(&id, timeline)
+                        .await
+                        .map(|_| "Timeline version saved".into())
+                        .unwrap_or_else(|error| error),
+                ));
+            });
+        }
+    };
+    rsx! { section { class: "panel editor-panel", h2 { "Non-destructive editor" }, p { class: "muted", "Recording {recording_id}. Raw tracks are preserved and timeline edits are versioned." },
+        if project.read().is_none() { p { class: "muted", "Loading editing project…" } }
+        if let Some(Err(_)) = project.read().as_ref() { button { onclick: create, "Create editing project" } }
+        if let Some(Ok(value)) = project.read().as_ref() { div { class: "editor-toolbar", button { onclick: edit_action("auto"), "Generate automatic edit" }, button { onclick: edit_action("undo"), "Undo" }, button { onclick: edit_action("redo"), "Redo" }, button { onclick: save, "Save version" }, label { "Transition " input { r#type: "range", min: "250", max: "350", value: "{transition}", oninput: move |event| transition.set(event.value().parse().unwrap_or(300)) } }, p { class: "muted", "Version {value[\"version\"]} · events {value[\"timeline\"][\"events\"].as_array().map_or(0, Vec::len)} · captions {value[\"timeline\"][\"captions\"].as_array().map_or(0, Vec::len)} · censorship markers {value[\"timeline\"][\"censorship\"].as_array().map_or(0, Vec::len)}" } } }
+        div { class: "editor-preview", h3 { "Preview playhead: {playhead} ms" }, input { r#type: "range", min: "0", max: "3600000", value: "{playhead}", oninput: move |event| playhead.set(event.value().parse().unwrap_or(0)) }, p { class: "muted", "Scrubbing changes the preview playhead; source media is never rewritten." } }
+        if let Some(message) = status() { p { class: "status", "{message}" } }
+    } }
+}
+
 #[component]
 fn Settings() -> Element {
     let mut full_name = use_signal(String::new);
@@ -1964,6 +2177,111 @@ async fn cancel_processing_job(id: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("Job cancellation failed ({})", response.status()))
+    }
+}
+
+async fn fetch_recording_sessions(id: &str) -> Result<serde_json::Value, String> {
+    let response = Request::get(&format!("/api/episodes/{id}/recordings"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach recordings".to_owned())?;
+    if response.ok() {
+        response
+            .json()
+            .await
+            .map_err(|_| "Invalid recording session response".to_owned())
+    } else {
+        Err(format!("Recording request failed ({})", response.status()))
+    }
+}
+
+async fn fetch_editing_project(recording_id: &str) -> Result<serde_json::Value, String> {
+    let response = Request::get(&format!("/api/recordings/{recording_id}/editing/project"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach editor".to_owned())?;
+    if response.ok() {
+        response
+            .json()
+            .await
+            .map_err(|_| "Invalid editing project response".to_owned())
+    } else {
+        Err(format!(
+            "Editing project request failed ({})",
+            response.status()
+        ))
+    }
+}
+
+async fn create_editing_project_request(recording_id: &str) -> Result<(), String> {
+    let response = Request::post(&format!("/api/recordings/{recording_id}/editing/project"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .header("content-type", "application/json")
+        .body("{}".to_owned())
+        .map_err(|_| "Unable to create editor request".to_owned())?
+        .send()
+        .await
+        .map_err(|_| "Unable to reach editor".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unable to create editing project ({})",
+            response.status()
+        ))
+    }
+}
+
+async fn save_editing_project_request(id: &str, timeline: serde_json::Value) -> Result<(), String> {
+    let response = Request::put(&format!("/api/editing/projects/{id}"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"timeline":timeline}).to_string())
+        .map_err(|_| "Unable to construct editor save".to_owned())?
+        .send()
+        .await
+        .map_err(|_| "Unable to reach editor".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unable to save editing project ({})",
+            response.status()
+        ))
+    }
+}
+
+async fn move_edit_request(id: &str, direction: &str) -> Result<(), String> {
+    let response = Request::post(&format!("/api/editing/projects/{id}/{direction}"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach editor".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unable to apply {direction} ({})",
+            response.status()
+        ))
+    }
+}
+
+async fn generate_auto_edit_request(recording_id: &str) -> Result<(), String> {
+    let response = Request::post(&format!("/api/recordings/{recording_id}/editing/auto"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach automatic editor".to_owned())?;
+    if response.ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Automatic edit unavailable ({})",
+            response.status()
+        ))
     }
 }
 

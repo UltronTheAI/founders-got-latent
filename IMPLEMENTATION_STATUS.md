@@ -83,6 +83,20 @@ This file records verified implementation state. It must be updated as features 
 - Host detection found the RTX 5050 Laptop GPU (8151 MiB, driver 592.27), but no Whisper model, RNNoise/DeepFilterNet tool, Silero VAD model or segmentation model is installed.
 - `ffmpeg` and `ffprobe` resolve to WinGet links that return access denied on this host, so no actual Whisper/audio-enhancement benchmark or GPU inference benchmark can honestly be reported.
 
+## Phase 10: non-destructive editing
+
+- Added persistent `editing_projects` and `editing_project_versions` tables. Every save creates a new immutable timeline version; raw recording chunks and transcript source files are never rewritten.
+- Added protected APIs for recording-session listing, project creation/loading, versioned save, undo, redo, automatic edit generation and deterministic render-instruction export.
+- Added timeline documents containing independent track references, layout events, transition durations, synchronized captions, overlap events, silence suggestions and reviewable censorship markers. Automatic edit generation consumes completed transcript timestamps and refuses to fabricate an edit when no completed transcript exists.
+- Added the Recordings editor surface with session selection, project creation, automatic-edit, undo/redo, transition configuration, playhead scrubbing and version save controls.
+- Added integration coverage proving timeline persistence, version navigation, deterministic render instructions and authorization.
+
+### Phase 10 limitations
+
+- A real browser video playback compositor, physical-media preview and final FFmpeg render using recorded media were not validated because this host still lacks usable FFmpeg/ffprobe execution and recorded source fixtures.
+- Automatic active-speaker accuracy, VAD-derived silence detection and word-level caption editing require completed local model jobs. The server emits no guessed speaker or silence events when those inputs are absent.
+- Host-approved censorship is represented as editable `review` markers in the versioned timeline; final beep/mute application remains a downstream rendering operation and is not claimed as validated.
+
 ## Last verified tests and builds
 
 - `cargo test --locked --workspace`: 13 tests passed (9 core, 4 server), including invalid queue transitions and concurrent admission.
