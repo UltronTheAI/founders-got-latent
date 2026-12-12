@@ -1099,10 +1099,31 @@ fn EditingPanel(recording_id: String) -> Element {
             });
         }
     };
+    let render = {
+        let mut status = status;
+        move |_| {
+            let id = project
+                .read()
+                .as_ref()
+                .and_then(|value| value.as_ref().ok())
+                .and_then(|value| value["id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            spawn(async move {
+                status.set(Some(
+                    start_render_request(&id)
+                        .await
+                        .map(|job| format!("Render queued: {job}"))
+                        .unwrap_or_else(|error| error),
+                ));
+            });
+        }
+    };
     rsx! { section { class: "panel editor-panel", h2 { "Non-destructive editor" }, p { class: "muted", "Recording {recording_id}. Raw tracks are preserved and timeline edits are versioned." },
         if project.read().is_none() { p { class: "muted", "Loading editing project…" } }
         if let Some(Err(_)) = project.read().as_ref() { button { onclick: create, "Create editing project" } }
         if let Some(Ok(value)) = project.read().as_ref() { div { class: "editor-toolbar", button { onclick: edit_action("auto"), "Generate automatic edit" }, button { onclick: edit_action("undo"), "Undo" }, button { onclick: edit_action("redo"), "Redo" }, button { onclick: save, "Save version" }, label { "Transition " input { r#type: "range", min: "250", max: "350", value: "{transition}", oninput: move |event| transition.set(event.value().parse().unwrap_or(300)) } }, p { class: "muted", "Version {value[\"version\"]} · events {value[\"timeline\"][\"events\"].as_array().map_or(0, Vec::len)} · captions {value[\"timeline\"][\"captions\"].as_array().map_or(0, Vec::len)} · censorship markers {value[\"timeline\"][\"censorship\"].as_array().map_or(0, Vec::len)}" } } }
+        div { class: "editor-actions", button { onclick: render, "Render final video" } }
         div { class: "editor-preview", h3 { "Preview playhead: {playhead} ms" }, input { r#type: "range", min: "0", max: "3600000", value: "{playhead}", oninput: move |event| playhead.set(event.value().parse().unwrap_or(0)) }, p { class: "muted", "Scrubbing changes the preview playhead; source media is never rewritten." } }
         if let Some(message) = status() { p { class: "status", "{message}" } }
     } }
@@ -2283,6 +2304,25 @@ async fn generate_auto_edit_request(recording_id: &str) -> Result<(), String> {
             response.status()
         ))
     }
+}
+
+async fn start_render_request(project_id: &str) -> Result<String, String> {
+    let response = Request::post(&format!("/api/editing/projects/{project_id}/render"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the rendering service".to_owned())?;
+    if !response.ok() {
+        return Err(format!("Render request failed ({})", response.status()));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| "Invalid render job response".to_owned())?;
+    value["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "Render job ID was missing".to_owned())
 }
 
 fn selected_episode() -> String {

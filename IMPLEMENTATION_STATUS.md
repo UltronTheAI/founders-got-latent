@@ -97,11 +97,26 @@ This file records verified implementation state. It must be updated as features 
 - Automatic active-speaker accuracy, VAD-derived silence detection and word-level caption editing require completed local model jobs. The server emits no guessed speaker or silence events when those inputs are absent.
 - Host-approved censorship is represented as editable `review` markers in the versioned timeline; final beep/mute application remains a downstream rendering operation and is not claimed as validated.
 
+## Phase 11: final rendering and export
+
+- Added persistent render jobs through the existing bounded CPU/GPU scheduler. Render jobs reference an editing project and recording session without modifying raw tracks.
+- Added FFmpeg rendering with configured 1920x1080/30 FPS output, H.264 encoding, AAC audio, fast-start MP4 metadata and CPU fallback. NVENC is selected only when the actual FFmpeg encoder list contains `h264_nvenc`.
+- Added real FFmpeg progress parsing from `-progress pipe:1`, persisted job progress, cancellation checks, retry/failure state and atomic `.rendering.mp4` publication.
+- Added ffprobe validation requiring a video stream at the configured resolution and an audio stream before an export is marked complete.
+- Added thumbnail extraction and an authenticated export download endpoint with path confinement and HTTP range support through Axum's file service.
+- Added a Render final video action to the editor and render-job integration coverage through the editing workflow.
+
+### Phase 11 limitations
+
+- The current renderer consumes the selected program track, or the first available video track, and applies deterministic scale/pad/fps composition. Full multi-track participant grid/layout animation, nameplate overlays, intro/outro assets and approved beep/mute filtergraph application remain pending validated media fixtures.
+- No real export speed, GPU utilization, file-size, synchronization or playback benchmark could be reported. FFmpeg/ffprobe on this host resolve to inaccessible WinGet links, and no complete multi-participant recording fixture is available.
+- Hardware detection did verify an NVIDIA GeForce RTX 5050 Laptop GPU with 8151 MiB reported VRAM and driver 592.27. NVENC selection remains runtime-gated on FFmpeg's encoder list; it was not validated because the local FFmpeg executable cannot start (`Access is denied`).
+
 ## Last verified tests and builds
 
-- `cargo test --locked --workspace`: 13 tests passed (9 core, 4 server), including invalid queue transitions and concurrent admission.
+- `cargo test --locked --workspace`: 19 tests passed (9 core, 10 server; UI and xtask crates currently have no unit tests), including versioned editing, render-job enqueueing, invalid queue transitions and concurrent admission.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
-- `cargo build --locked --release --workspace`: passed.
+- `cargo build --locked --release -p fgl-server`: passed.
 - `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed.
 - Real Playwright browser smoke test executed against a running local server.
 - Screenshots captured under `output/playwright/`.

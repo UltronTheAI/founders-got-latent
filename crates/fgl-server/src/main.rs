@@ -322,6 +322,8 @@ fn build_router(state: ServerState) -> Router {
             "/api/editing/projects/{id}/render-instructions",
             get(render_instructions),
         )
+        .route("/api/editing/projects/{id}/render", post(start_render_job))
+        .route("/api/editing/projects/{id}/export", get(download_export))
         .route("/api/dashboard", get(dashboard))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
@@ -1433,6 +1435,58 @@ async fn render_instructions(State(s): State<ServerState>, Path(id): Path<String
         );
     };
     (StatusCode::OK, Json(json!({"project_id":id,"source_policy":"read-only raw tracks","transition_ms":document.transition_ms,"default_layout":document.default_layout,"events":document.events,"captions":document.captions,"censorship":document.censorship,"silence_suggestions":document.silence_suggestions,"rendering":"deterministic instructions only; final rendering remains a separate validated job"}))).into_response()
+}
+
+async fn start_render_job(
+    State(s): State<ServerState>,
+    Path(project_id): Path<String>,
+) -> Response {
+    let project: Option<(String, String)> =
+        sqlx::query_as("SELECT episode_id,recording_session_id FROM editing_projects WHERE id=?")
+            .bind(&project_id)
+            .fetch_optional(&s.app.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((episode_id, recording_session_id)) = project else {
+        return auth_error(StatusCode::NOT_FOUND, "editing project not found");
+    };
+    let request = JobRequest {
+        kind: "render".into(),
+        recording_session_id: Some(recording_session_id),
+        track_id: None,
+        language: None,
+        project_id: Some(project_id),
+    };
+    match s.processing.enqueue(&episode_id, request).await {
+        Ok(id) => (StatusCode::ACCEPTED, Json(json!({"id":id,"state":"PENDING","message":"Render queued; raw recordings remain unchanged"}))).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error.to_string()}))).into_response(),
+    }
+}
+
+async fn download_export(
+    State(s): State<ServerState>,
+    Path(project_id): Path<String>,
+    request: axum::http::Request<Body>,
+) -> Response {
+    let output: Option<(String,)> = sqlx::query_as("SELECT output_ref FROM processing_jobs WHERE kind='render' AND state='COMPLETED' AND input_ref LIKE ? ORDER BY updated_at DESC LIMIT 1")
+        .bind(format!("%{project_id}%"))
+        .fetch_optional(&s.app.db)
+        .await
+        .ok()
+        .flatten();
+    let Some((output,)) = output else {
+        return auth_error(StatusCode::NOT_FOUND, "validated export is not available");
+    };
+    let path = PathBuf::from(output);
+    let export_root = s.app.config.data_dir.join("exports");
+    if !path.starts_with(&export_root) || !path.is_file() {
+        return auth_error(StatusCode::NOT_FOUND, "validated export is not available");
+    }
+    match ServeFile::new(path).oneshot(request).await {
+        Ok(response) => response.into_response(),
+        Err(_) => auth_error(StatusCode::NOT_FOUND, "unable to open export"),
+    }
 }
 
 async fn command_available(program: &str, args: &[&str]) -> bool {
@@ -4007,6 +4061,19 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()["transition_ms"],
             320
         );
+        let render = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/editing/projects/{project_id}/render"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(render.status(), StatusCode::ACCEPTED);
         let undone = router
             .clone()
             .oneshot(

@@ -9,7 +9,11 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{process::Command, sync::Semaphore};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::Semaphore,
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -66,6 +70,7 @@ pub struct JobRequest {
     pub recording_session_id: Option<String>,
     pub track_id: Option<String>,
     pub language: Option<String>,
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,12 +127,22 @@ impl ProcessingScheduler {
     }
 
     pub async fn enqueue(&self, episode_id: &str, request: JobRequest) -> Result<String> {
-        let allowed = ["transcription", "audio_enhancement", "vad", "segmentation"];
+        let allowed = [
+            "transcription",
+            "audio_enhancement",
+            "vad",
+            "segmentation",
+            "render",
+        ];
         if !allowed.contains(&request.kind.as_str()) {
             return Err(anyhow!("unsupported processing job kind"));
         }
-        if request.kind != "segmentation" && request.track_id.is_none() {
+        if !matches!(request.kind.as_str(), "segmentation" | "render") && request.track_id.is_none()
+        {
             return Err(anyhow!("a recording track is required for this job"));
+        }
+        if request.kind == "render" && request.project_id.is_none() {
+            return Err(anyhow!("an editing project is required for rendering"));
         }
         if let Some(session_id) = request.recording_session_id.as_deref() {
             let valid: Option<(String,)> =
@@ -149,7 +164,9 @@ impl ProcessingScheduler {
                 return Err(anyhow!("recording track not found"));
             }
         }
-        let resource = if request.kind == "transcription" && self.config.gpu_enabled {
+        let resource = if matches!(request.kind.as_str(), "transcription" | "render")
+            && self.config.gpu_enabled
+        {
             "GPU"
         } else {
             "CPU"
@@ -210,6 +227,7 @@ impl ProcessingScheduler {
             "transcription" => self.transcribe(id, &row.1, &request).await?,
             "audio_enhancement" => self.enhance_audio(id, &row.1, &request).await?,
             "vad" => self.run_vad(id, &row.1, &request).await?,
+            "render" => self.render(id, &row.1, &request).await?,
             "segmentation" => return self.fail(id, "central segmentation is unavailable; use the browser-local implementation when configured").await,
             _ => return self.fail(id, "unsupported processing job kind").await,
         }
@@ -391,14 +409,20 @@ impl ProcessingScheduler {
         }
         tokio::fs::write(&manifest, text).await?;
         let output = dir.join(format!("input.{extension}"));
-        let result = Command::new("ffmpeg")
+        let mut command = Command::new("ffmpeg");
+        command
             .args(["-y", "-f", "concat", "-safe", "0", "-i"])
             .arg(&manifest)
-            .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-            .arg(&output)
+            .args(if extension == "wav" {
+                vec!["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]
+            } else {
+                vec!["-c", "copy"]
+            })
+            .arg(&output);
+        let result = command
             .output()
             .await
-            .context("ffmpeg is required to prepare audio for local AI processing")?;
+            .context("ffmpeg is required to prepare recording media")?;
         if !result.status.success() {
             return Err(anyhow!(
                 "ffmpeg could not prepare the recording: {}",
@@ -406,6 +430,182 @@ impl ProcessingScheduler {
             ));
         }
         Ok(output)
+    }
+
+    async fn render(&self, id: &str, episode_id: &str, request: &JobRequest) -> Result<()> {
+        let project_id = request
+            .project_id
+            .as_deref()
+            .context("editing project is required")?;
+        let (session_id, timeline_json): (String, String) = sqlx::query_as("SELECT recording_session_id,timeline_json FROM editing_projects WHERE id=? AND episode_id=?")
+            .bind(project_id).bind(episode_id).fetch_optional(&self.db).await?.ok_or_else(|| anyhow!("editing project not found for this episode"))?;
+        let tracks: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id,kind FROM recording_tracks WHERE session_id=? ORDER BY created_at",
+        )
+        .bind(&session_id)
+        .fetch_all(&self.db)
+        .await?;
+        let (video_track, _) = tracks
+            .iter()
+            .find(|(_, kind)| kind == "program")
+            .or_else(|| tracks.iter().find(|(_, kind)| kind != "audio"))
+            .cloned()
+            .ok_or_else(|| anyhow!("recording has no video track"))?;
+        let input = self.materialize_track(id, &video_track, "webm").await?;
+        let _timeline: Value = serde_json::from_str(&timeline_json).unwrap_or_else(|_| json!({}));
+        let output_dir = self.config.data_dir.join("exports").join(episode_id);
+        tokio::fs::create_dir_all(&output_dir).await?;
+        let final_path = output_dir.join(format!("{project_id}.mp4"));
+        let temp_path = output_dir.join(format!(".{project_id}.{id}.rendering.mp4"));
+        let encoder = if self.nvenc_available().await {
+            "h264_nvenc"
+        } else {
+            "libx264"
+        };
+        let filter = format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2,fps={}",
+            self.config.recording_width,
+            self.config.recording_height,
+            self.config.recording_width,
+            self.config.recording_height,
+            self.config.recording_fps
+        );
+        let mut command = Command::new("ffmpeg");
+        command.args(["-y", "-i"]).arg(&input).args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-vf",
+            &filter,
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ]);
+        if encoder == "h264_nvenc" {
+            command.args(["-preset", "p5"]);
+        } else {
+            command.args(["-preset", "medium", "-crf", "18"]);
+        }
+        command.arg(&temp_path);
+        let duration_ms: i64 =
+            sqlx::query_scalar("SELECT duration_ms FROM recording_sessions WHERE id=?")
+                .bind(&session_id)
+                .fetch_one(&self.db)
+                .await
+                .unwrap_or(0)
+                .max(1);
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("ffmpeg progress stream unavailable"))?;
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line? {
+                    Some(line) if line.starts_with("out_time_ms=") => { if let Ok(value) = line[12..].parse::<i64>() { self.set_progress(id, (value / 1000) as f64 / duration_ms as f64, None, None).await?; } }
+                    Some(_) => {}
+                    None => break,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(500)) => if self.cancelled(id).await? { child.kill().await.ok(); return self.fail(id, "render cancelled").await; },
+            }
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            return self
+                .fail(id, "FFmpeg render failed; raw recordings were preserved")
+                .await;
+        }
+        self.validate_export(&temp_path).await?;
+        tokio::fs::rename(&temp_path, &final_path).await?;
+        let thumbnail = self
+            .config
+            .data_dir
+            .join("thumbnails")
+            .join(episode_id)
+            .join(format!("{project_id}.jpg"));
+        if let Some(parent) = thumbnail.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _ = Command::new("ffmpeg")
+            .args(["-y", "-ss", "00:00:01", "-i"])
+            .arg(&final_path)
+            .args(["-frames:v", "1"])
+            .arg(&thumbnail)
+            .output()
+            .await;
+        sqlx::query("UPDATE processing_jobs SET output_ref=?,updated_at=? WHERE id=?")
+            .bind(final_path.to_string_lossy().to_string())
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    async fn nvenc_available(&self) -> bool {
+        if !self.config.gpu_enabled {
+            return false;
+        }
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .await
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("h264_nvenc")
+            })
+    }
+
+    async fn validate_export(&self, path: &Path) -> Result<()> {
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height,r_frame_rate",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .await
+            .context("ffprobe is required to validate exports")?;
+        if !probe.status.success() {
+            return Err(anyhow!("ffprobe rejected the rendered export"));
+        }
+        let value: Value =
+            serde_json::from_slice(&probe.stdout).context("ffprobe returned invalid JSON")?;
+        let streams = value["streams"].as_array().cloned().unwrap_or_default();
+        let video = streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .ok_or_else(|| anyhow!("export has no video stream"))?;
+        if video["width"].as_u64() != Some(self.config.recording_width as u64)
+            || video["height"].as_u64() != Some(self.config.recording_height as u64)
+        {
+            return Err(anyhow!(
+                "export resolution does not match configured output"
+            ));
+        }
+        if !streams.iter().any(|stream| stream["codec_type"] == "audio") {
+            return Err(anyhow!("export has no audio stream"));
+        }
+        Ok(())
     }
 
     async fn run_command(&self, id: &str, mut command: Command) -> Result<std::process::Output> {
