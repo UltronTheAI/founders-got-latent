@@ -91,6 +91,28 @@ mod browser {
       element.requestFullscreen?.();
       return true;
     }
+    export function program_stream_from_stage() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1920; canvas.height = 1080;
+      const context = canvas.getContext('2d');
+      const draw = () => {
+        if (!context) return;
+        context.fillStyle = '#09090B'; context.fillRect(0, 0, canvas.width, canvas.height);
+        const share = document.getElementById('fgl-screen-share');
+        const local = document.getElementById('fgl-local-media');
+        if (share && share.readyState >= 2 && share.videoWidth) context.drawImage(share, 0, 0, 1344, 756);
+        if (local && local.readyState >= 2 && local.videoWidth) context.drawImage(local, 1360, 20, 520, 292);
+        document.querySelectorAll('#fgl-remote-grid video').forEach((video, index) => {
+          if (video.readyState >= 2 && video.videoWidth) context.drawImage(video, 1360, 330 + index * 210, 250, 180);
+        });
+        requestAnimationFrame(draw);
+      };
+      draw();
+      const output = canvas.captureStream(30);
+      const localStream = local?.srcObject;
+      localStream?.getAudioTracks?.().forEach(track => output.addTrack(track));
+      return output;
+    }
     "#)]
     extern "C" {
         fn mesh_create(
@@ -103,6 +125,7 @@ mod browser {
         fn mesh_call(mesh: &JsValue, method: &str, args: &JsValue) -> JsValue;
         fn set_remote_volume(volume: f64);
         fn fullscreen_element(id: &str) -> bool;
+        fn program_stream_from_stage() -> JsValue;
     }
 
     pub struct RealtimeClient {
@@ -324,6 +347,10 @@ mod browser {
         pub fn toggle_fullscreen(&self, element_id: &str) -> bool {
             fullscreen_element(element_id)
         }
+
+        pub fn program_stream(&self) -> JsValue {
+            program_stream_from_stage()
+        }
     }
 }
 
@@ -351,6 +378,9 @@ impl RealtimeClient {
     pub fn set_remote_volume(&self, _volume: f64) {}
     pub fn toggle_fullscreen(&self, _element_id: &str) -> bool {
         false
+    }
+    pub fn program_stream(&self) -> wasm_bindgen::JsValue {
+        wasm_bindgen::JsValue::NULL
     }
 }
 

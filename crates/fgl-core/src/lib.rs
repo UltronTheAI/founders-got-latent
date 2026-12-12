@@ -177,6 +177,7 @@ pub async fn open_database(url: &str) -> Result<SqlitePool> {
         .execute(&pool)
         .await?;
     migrate(&pool).await?;
+    recover_interrupted_recordings(&pool).await?;
     Ok(pool)
 }
 async fn migrate(db: &SqlitePool) -> Result<()> {
@@ -191,6 +192,11 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS host_profiles (id INTEGER PRIMARY KEY CHECK(id=1), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS application_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS participant_profiles (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), invitation_id TEXT REFERENCES invitations(id), full_name TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', designation TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', project_name TEXT NOT NULL DEFAULT '', biography TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', profile_object_key TEXT, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS recording_sessions (id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id), state TEXT NOT NULL, started_at TEXT NOT NULL, paused_at TEXT, stopped_at TEXT, duration_ms INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, missing_chunks INTEGER NOT NULL DEFAULT 0, recovery_status TEXT NOT NULL DEFAULT 'healthy', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS recording_tracks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES recording_sessions(id), participant_id TEXT, kind TEXT NOT NULL, mime TEXT NOT NULL, object_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, last_timestamp_ms INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(session_id, kind, participant_id))",
+        "CREATE TABLE IF NOT EXISTS recording_chunks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES recording_sessions(id), track_id TEXT NOT NULL REFERENCES recording_tracks(id), sequence INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL, checksum TEXT NOT NULL, object_key TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(track_id, sequence))",
+        "CREATE INDEX IF NOT EXISTS idx_recording_chunks_track_sequence ON recording_chunks(track_id, sequence)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_recording_one_active ON recording_sessions(episode_id) WHERE state IN ('RECORDING','PAUSED','FINALIZING')",
         "CREATE INDEX IF NOT EXISTS idx_queue_episode_state_position ON queue_entries(episode_id, state, position)",
         "CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)",
     ] {
@@ -214,6 +220,20 @@ async fn migrate(db: &SqlitePool) -> Result<()> {
     ] {
         let _ = sqlx::query(sql).execute(db).await;
     }
+    Ok(())
+}
+
+async fn recover_interrupted_recordings(db: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "UPDATE recording_sessions SET state='INTERRUPTED', recovery_status='server_restart', updated_at=? WHERE state IN ('RECORDING','PAUSED')",
+    )
+    .bind(now())
+    .execute(db)
+    .await?;
+    sqlx::query("UPDATE episodes SET state='PROCESSING', updated_at=? WHERE state='RECORDING'")
+        .bind(now())
+        .execute(db)
+        .await?;
     Ok(())
 }
 pub fn hash_secret(value: &str) -> String {

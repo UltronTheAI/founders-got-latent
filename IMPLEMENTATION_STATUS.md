@@ -40,7 +40,27 @@ This file records verified implementation state. It must be updated as features 
 - Phase 7 private studio interface: replaced the placeholder studio composition with a dark broadcast control room containing a responsive 16:9 presentation surface, live local/remote media area, host accenting, participant roster, episode metadata, queue controls and layout selection for discussion, screen-share and focused-speaker modes.
 - Phase 7 live controls: wired microphone/camera toggles, camera and microphone device switching, screen-share start/stop with sender restoration and track cleanup, remote participant volume, fullscreen preview, studio exit and honest media/signaling status reporting.
 - Phase 7 authorization: added the authenticated host participant-removal service and `participant.removed` signaling notification. Waiting-room participants remain isolated from the private stage room.
-- Phase 7 unavailable-feature handling: recording controls are not presented as operational; the studio explicitly explains that browser recording ingestion is not implemented. Background effects are visibly disabled until a segmentation model/service is configured.
+- Phase 7 unavailable-feature handling: background effects remain visibly disabled until a segmentation model/service is configured. Phase 8 adds real browser MediaRecorder ingestion instead of a timer-only recording control.
+
+## Phase 8: live recording
+
+- Added additive SQLite recording manifests: `recording_sessions`, `recording_tracks` and `recording_chunks`, including unique active-session and per-track sequence constraints. Interrupted recording sessions are marked recoverable during database startup.
+- Added authenticated recording lifecycle endpoints for start, pause, resume, stop, active-session lookup and status. Stop records elapsed duration before asynchronous finalization.
+- Added authenticated track registration and bounded 8 MiB chunk upload endpoints. Chunk uploads include sequence, timestamp, duration and SHA-256 checksum metadata, use atomic storage finalization through the storage abstraction, and are idempotent for repeated identical uploads.
+- Added participant authorization so a participant can only create/upload their own `participant` track; the authenticated host can create host and composited program tracks.
+- Added browser WASM MediaRecorder integration using one-second WebM chunks, bounded upload queues, retry backoff, explicit upload errors and backpressure pausing. Recorder teardown waits for the final asynchronous data event before releasing the recorder.
+- Added FFmpeg concat assembly and ffprobe validation for each recorded track. Finalization marks the durable session `FINALIZED` only after validation; failures remain visible as `FAILED` with a recovery status.
+- Added server integration coverage for recording session creation, track registration, checksum verification, idempotent duplicate chunks, pause/resume state and persisted upload status. Workspace total is now 14 tests (9 core, 5 server).
+
+## Phase 8 verification
+
+- `cargo fmt --all`: passed.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
+- `cargo test --locked --workspace`: passed, 14 tests total (9 core, 5 server).
+- `cargo check --locked --workspace`: passed.
+- `cargo check --locked -p fgl-ui --target wasm32-unknown-unknown`: passed.
+- FFmpeg and ffprobe are installed on this Windows host and NVIDIA reports an RTX 5050 Laptop GPU with 8151 MiB VRAM. NVENC operation has not yet been exercised by an FGL export.
+- A real multi-participant browser recording, screen-share capture, interrupted upload recovery and playable FGL-assembled output could not be validated in this environment: the available headless browser has no physical media devices, Playwright multi-context execution is unavailable, and the Dioxus CLI rebuild remains blocked by its version/download issue documented below. No synthetic browser result is presented as a real media success.
 
 ## Last verified tests and builds
 
@@ -74,7 +94,7 @@ This file records verified implementation state. It must be updated as features 
 - Full camera/microphone device checks and browser media onboarding; participant session creation, cookie persistence and `/api/participant/session` reconnection validation are implemented.
 - Browser-level verification on real webcam/microphone hardware, including device switching, mute/camera toggles, speaker routing and cleanup after navigation.
 - Independent-browser WebRTC transmission, screen-share reception, disconnect/reconnect and TURN relay validation.
-- Independent browser recording ingestion, recovery and playback library.
+- Independent browser recording ingestion, recovery and playback library validation on physical/synthetic browser media devices.
 - Audio enhancement, Whisper transcription, Hinglish captions, censorship review, segmentation, editing and final rendering.
 - Full dashboard host/guest presence and OS CPU/RAM/GPU telemetry.
 
@@ -85,5 +105,6 @@ This file records verified implementation state. It must be updated as features 
 - Phase 5 browser validation is not claimed: Playwright could not be launched because `npx` stalled resolving the CLI package in this environment. Actual remote-network validation additionally requires a reachable TURN service for restrictive NAT/firewall paths; Cloudflare Tunnel only carries HTTP/WebSocket signaling.
 - The requested multi-context Phase 6 browser test was not completed: the installed Chromium Python runner could authenticate and create an episode, but the environment did not provide a stable second independent participant context/media-device run. No WebRTC or queue admission browser success is claimed from that partial smoke.
 - FFmpeg, local AI models and NVIDIA encoder availability must be validated on the deployment host before media claims are made.
+- The release executable builds successfully, but `cargo run --release -p fgl-server` attempted the required stale-asset rebuild and was blocked because `dx` could not download the missing `generator` crate from `static.crates.io`. The executable therefore did not reach its HTTP listener in this environment. Existing manually bound bundles remain available under ignored `target/` paths for controlled smoke tests.
 - The browser build was validated with the installed CLI, but its development bundle still emits the Dioxus rebuild toast and browser-console noise; a production `dx build --release` bundle should be selected once the CLI/framework versions are intentionally aligned.
 

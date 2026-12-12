@@ -18,6 +18,7 @@ fgl-core = { path = "../fgl-core" }
 moka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 socketioxide.workspace = true
 tokio.workspace = true

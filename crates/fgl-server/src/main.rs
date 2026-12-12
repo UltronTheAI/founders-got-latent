@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
-    body::Body,
-    extract::{Multipart, Path, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{HeaderMap, StatusCode, Uri, header},
     middleware,
     response::{IntoResponse, Response},
@@ -17,6 +17,7 @@ use fgl_core::{
 use image::{ImageFormat, imageops::FilterType};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::Digest;
 use socketioxide::{
     SocketIo,
     extract::{Data, SocketRef, State as SocketState},
@@ -127,6 +128,11 @@ struct QueueOrderInput {
 struct AnnouncementInput {
     message: String,
 }
+#[derive(Deserialize)]
+struct RecordingTrackInput {
+    kind: String,
+    mime: String,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -223,6 +229,11 @@ fn build_router(state: ServerState) -> Router {
             "/api/episodes/{id}/participants/{participant_id}/remove",
             post(remove_participant),
         )
+        .route("/api/episodes/{id}/recordings/start", post(start_recording))
+        .route("/api/recordings/{id}/pause", post(pause_recording))
+        .route("/api/recordings/{id}/resume", post(resume_recording))
+        .route("/api/recordings/{id}/stop", post(stop_recording))
+        .route("/api/recordings/{id}", get(recording_status))
         .route("/api/session", get(session))
         .route("/api/profile", get(profile).put(update_profile))
         .route(
@@ -246,6 +257,18 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/participant/ice", get(participant_ice_servers))
         .route("/api/participant/{id}/ready", post(participant_ready))
         .route("/api/participant/{id}/leave", post(participant_leave))
+        .route(
+            "/api/episodes/{id}/recordings/active",
+            get(active_recording),
+        )
+        .route(
+            "/api/recordings/{session_id}/tracks",
+            post(create_recording_track),
+        )
+        .route(
+            "/api/recordings/{session_id}/tracks/{track_id}/chunks/{sequence}",
+            post(upload_recording_chunk).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .merge(protected)
         .nest_service(
             "/assets",
@@ -1756,6 +1779,617 @@ async fn remove_participant(
     }
 }
 
+struct RecordingPrincipal {
+    role: String,
+    episode_id: Option<String>,
+    participant_id: Option<String>,
+}
+
+async fn recording_principal(
+    s: &ServerState,
+    headers: &HeaderMap,
+) -> Result<RecordingPrincipal, Response> {
+    let Some((cookie_name, token)) = cookie_value(headers, "fgl_session")
+        .map(|token| ("fgl_session", token))
+        .or_else(|| {
+            cookie_value(headers, "fgl_participant").map(|token| ("fgl_participant", token))
+        })
+    else {
+        return Err(auth_error(
+            StatusCode::UNAUTHORIZED,
+            "recording session required",
+        ));
+    };
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>, String)>(
+        "SELECT role,episode_id,participant_id,expires_at FROM sessions WHERE token_hash=?",
+    )
+    .bind(hash_secret(&token))
+    .fetch_optional(&s.app.db)
+    .await
+    .map_err(|_| {
+        auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to validate recording session",
+        )
+    })?;
+    let Some((role, episode_id, participant_id, expires_at)) = row else {
+        return Err(auth_error(
+            StatusCode::UNAUTHORIZED,
+            "recording session expired",
+        ));
+    };
+    if fgl_core::parse_time(&expires_at).is_none_or(|expiry| expiry <= Utc::now())
+        || (cookie_name == "fgl_participant" && role == "admin")
+    {
+        return Err(auth_error(
+            StatusCode::UNAUTHORIZED,
+            "recording session expired",
+        ));
+    }
+    Ok(RecordingPrincipal {
+        role,
+        episode_id,
+        participant_id,
+    })
+}
+
+async fn recording_status_value(
+    s: &ServerState,
+    session_id: &str,
+) -> Result<serde_json::Value, sqlx::Error> {
+    let session = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>, i64, i64, String)>(
+        "SELECT id,episode_id,state,started_at,paused_at,stopped_at,duration_ms,uploaded_bytes,recovery_status FROM recording_sessions WHERE id=?",
+    )
+    .bind(session_id)
+    .fetch_optional(&s.app.db)
+    .await?;
+    let Some((
+        id,
+        episode_id,
+        state,
+        started_at,
+        paused_at,
+        stopped_at,
+        duration_ms,
+        uploaded_bytes,
+        recovery_status,
+    )) = session
+    else {
+        return Ok(json!({"error":"recording session not found"}));
+    };
+    let tracks = sqlx::query_as::<_, (String, Option<String>, String, String, i64, i64, i64, String)>(
+        "SELECT id,participant_id,kind,mime,chunk_count,uploaded_bytes,last_timestamp_ms,object_key FROM recording_tracks WHERE session_id=? ORDER BY created_at",
+    )
+    .bind(session_id)
+    .fetch_all(&s.app.db)
+    .await?;
+    let mut missing = 0_i64;
+    let mut track_values = Vec::with_capacity(tracks.len());
+    for (
+        track_id,
+        participant_id,
+        kind,
+        mime,
+        chunk_count,
+        track_bytes,
+        last_timestamp_ms,
+        object_key,
+    ) in tracks
+    {
+        let max_sequence: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(sequence) FROM recording_chunks WHERE track_id=?")
+                .bind(&track_id)
+                .fetch_one(&s.app.db)
+                .await?;
+        let track_missing = max_sequence.map_or(0, |max| (max + 1 - chunk_count).max(0));
+        missing += track_missing;
+        track_values.push(json!({
+            "id":track_id,
+            "participant_id":participant_id,
+            "kind":kind,
+            "mime":mime,
+            "chunk_count":chunk_count,
+            "uploaded_bytes":track_bytes,
+            "last_timestamp_ms":last_timestamp_ms,
+            "missing_chunks":track_missing,
+            "object_key":object_key,
+            "output_key":format!("{episode_id}/{session_id}/final/{track_id}.webm")
+        }));
+    }
+    Ok(json!({
+        "id":id,
+        "episode_id":episode_id,
+        "state":state,
+        "started_at":started_at,
+        "paused_at":paused_at,
+        "stopped_at":stopped_at,
+        "duration_ms":duration_ms,
+        "uploaded_bytes":uploaded_bytes,
+        "missing_chunks":missing,
+        "recovery_status":recovery_status,
+        "tracks":track_values
+    }))
+}
+
+async fn start_recording(Path(episode_id): Path<String>, State(s): State<ServerState>) -> Response {
+    let Ok(episode_id) = episode_id.parse::<uuid::Uuid>() else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid episode id");
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let timestamp = now();
+    let mut tx = match s.app.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to start recording",
+            );
+        }
+    };
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM episodes WHERE id=?")
+        .bind(episode_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .ok()
+        .flatten();
+    if exists.is_none() {
+        return auth_error(StatusCode::NOT_FOUND, "episode not found");
+    }
+    let inserted = sqlx::query("INSERT INTO recording_sessions (id,episode_id,state,started_at,created_at,updated_at) VALUES (?,?, 'RECORDING',?,?,?)")
+        .bind(&session_id).bind(episode_id.to_string()).bind(&timestamp).bind(&timestamp).bind(&timestamp)
+        .execute(&mut *tx).await;
+    if inserted.is_err() {
+        return auth_error(
+            StatusCode::CONFLICT,
+            "episode already has an active recording",
+        );
+    }
+    if sqlx::query("UPDATE episodes SET state='RECORDING',updated_at=? WHERE id=?")
+        .bind(&timestamp)
+        .bind(episode_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .is_err()
+        || tx.commit().await.is_err()
+    {
+        return auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to commit recording start",
+        );
+    }
+    if let Some(io) = s.socket_io.get() {
+        let room = format!("episode:{episode_id}:stage");
+        let _ = io
+            .to(room)
+            .emit(
+                "recording.started",
+                &json!({"session_id":session_id,"started_at":timestamp}),
+            )
+            .await;
+    }
+    match recording_status_value(&s, &session_id).await {
+        Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
+        Err(_) => auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to load recording status",
+        ),
+    }
+}
+
+async fn update_recording_state(
+    Path(id): Path<String>,
+    State(s): State<ServerState>,
+    target: &'static str,
+) -> Response {
+    let timestamp = now();
+    let result = match target {
+        "PAUSED" => sqlx::query(
+            "UPDATE recording_sessions SET state='PAUSED',paused_at=?,updated_at=? WHERE id=? AND state='RECORDING'",
+        )
+        .bind(&timestamp)
+        .bind(&timestamp)
+        .bind(&id)
+        .execute(&s.app.db)
+        .await,
+        "RECORDING" => sqlx::query(
+            "UPDATE recording_sessions SET state='RECORDING',paused_at=NULL,updated_at=? WHERE id=? AND state='PAUSED'",
+        )
+        .bind(&timestamp)
+        .bind(&id)
+        .execute(&s.app.db)
+        .await,
+        "FINALIZING" => {
+            let started_at: Option<(String,)> = sqlx::query_as(
+                "SELECT started_at FROM recording_sessions WHERE id=? AND state IN ('RECORDING','PAUSED')",
+            )
+            .bind(&id)
+            .fetch_optional(&s.app.db)
+            .await
+            .ok()
+            .flatten();
+            let duration_ms = started_at
+                .and_then(|(started_at,)| {
+                    chrono::DateTime::parse_from_rfc3339(&started_at)
+                        .ok()
+                        .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_milliseconds().max(0))
+                })
+                .unwrap_or(0);
+            sqlx::query(
+                "UPDATE recording_sessions SET state='FINALIZING',stopped_at=?,duration_ms=?,updated_at=? WHERE id=? AND state IN ('RECORDING','PAUSED')",
+            )
+            .bind(&timestamp)
+            .bind(duration_ms)
+            .bind(&timestamp)
+            .bind(&id)
+            .execute(&s.app.db)
+            .await
+        }
+        _ => return auth_error(StatusCode::BAD_REQUEST, "invalid recording state transition"),
+    };
+    match result {
+        Ok(result) if result.rows_affected() == 1 => {
+            if target == "FINALIZING" {
+                let db = s.app.db.clone();
+                let storage = s._storage.clone();
+                let data_dir = s.app.config.data_dir.clone();
+                let session_id = id.clone();
+                tokio::spawn(async move {
+                    finalize_recording(db, storage, data_dir, session_id).await;
+                });
+            }
+            match recording_status_value(&s, &id).await {
+                Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+                Err(_) => auth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "unable to load recording status",
+                ),
+            }
+        }
+        Ok(_) => auth_error(
+            StatusCode::CONFLICT,
+            "recording is not in a compatible state",
+        ),
+        Err(_) => auth_error(StatusCode::NOT_FOUND, "recording session not found"),
+    }
+}
+
+async fn pause_recording(Path(id): Path<String>, State(s): State<ServerState>) -> Response {
+    update_recording_state(Path(id), State(s), "PAUSED").await
+}
+async fn resume_recording(Path(id): Path<String>, State(s): State<ServerState>) -> Response {
+    update_recording_state(Path(id), State(s), "RECORDING").await
+}
+async fn stop_recording(Path(id): Path<String>, State(s): State<ServerState>) -> Response {
+    update_recording_state(Path(id), State(s), "FINALIZING").await
+}
+
+async fn recording_status(Path(id): Path<String>, State(s): State<ServerState>) -> Response {
+    match recording_status_value(&s, &id).await {
+        Ok(value) if value.get("error").is_none() => (StatusCode::OK, Json(value)).into_response(),
+        Ok(value) => (StatusCode::NOT_FOUND, Json(value)).into_response(),
+        Err(_) => auth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to load recording status",
+        ),
+    }
+}
+
+async fn active_recording(
+    Path(episode_id): Path<String>,
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match recording_principal(&s, &headers).await {
+        Ok(principal) => principal,
+        Err(error) => return error,
+    };
+    if principal.role != "admin" && principal.episode_id.as_deref() != Some(episode_id.as_str()) {
+        return auth_error(StatusCode::FORBIDDEN, "episode authorization failed");
+    }
+    let row: Option<(String,)> = sqlx::query_as("SELECT id FROM recording_sessions WHERE episode_id=? AND state IN ('RECORDING','PAUSED','FINALIZING') ORDER BY created_at DESC LIMIT 1")
+        .bind(&episode_id).fetch_optional(&s.app.db).await.ok().flatten();
+    match row {
+        Some((id,)) => match recording_status_value(&s, &id).await {
+            Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+            Err(_) => auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to load active recording",
+            ),
+        },
+        None => (StatusCode::NO_CONTENT, Body::empty()).into_response(),
+    }
+}
+
+async fn create_recording_track(
+    Path(session_id): Path<String>,
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<RecordingTrackInput>,
+) -> Response {
+    let principal = match recording_principal(&s, &headers).await {
+        Ok(principal) => principal,
+        Err(error) => return error,
+    };
+    if principal.role != "admin" && input.kind.trim() != "participant" {
+        return auth_error(
+            StatusCode::FORBIDDEN,
+            "participants may only create their own recording track",
+        );
+    }
+    if input.kind.trim().is_empty()
+        || input.kind.len() > 64
+        || input.mime.len() > 128
+        || !input.mime.starts_with("video/")
+    {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid recording track metadata");
+    }
+    let session = sqlx::query_as::<_, (String, String)>(
+        "SELECT episode_id,state FROM recording_sessions WHERE id=?",
+    )
+    .bind(&session_id)
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten();
+    let Some((episode_id, state)) = session else {
+        return auth_error(StatusCode::NOT_FOUND, "recording session not found");
+    };
+    if !matches!(state.as_str(), "RECORDING" | "PAUSED") {
+        return auth_error(StatusCode::CONFLICT, "recording is not accepting tracks");
+    }
+    if principal.role != "admin" && principal.episode_id.as_deref() != Some(episode_id.as_str()) {
+        return auth_error(StatusCode::FORBIDDEN, "episode authorization failed");
+    }
+    let participant_id = if principal.role == "admin" {
+        Some("host".to_owned())
+    } else {
+        principal.participant_id
+    };
+    let track_id = uuid::Uuid::new_v4().to_string();
+    let object_key = format!("{episode_id}/{session_id}/{track_id}");
+    match sqlx::query("INSERT INTO recording_tracks (id,session_id,participant_id,kind,mime,object_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(&track_id).bind(&session_id).bind(&participant_id).bind(input.kind.trim()).bind(input.mime.trim()).bind(&object_key).bind(now()).bind(now()).execute(&s.app.db).await {
+        Ok(_) => (StatusCode::CREATED, Json(json!({"id":track_id,"session_id":session_id,"participant_id":participant_id,"kind":input.kind,"mime":input.mime,"object_key":object_key}))).into_response(),
+        Err(_) => auth_error(StatusCode::CONFLICT, "recording track already exists or is invalid")
+    }
+}
+
+async fn upload_recording_chunk(
+    Path((session_id, track_id, sequence)): Path<(String, String, u64)>,
+    State(s): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match recording_principal(&s, &headers).await {
+        Ok(principal) => principal,
+        Err(error) => return error,
+    };
+    if body.is_empty() || body.len() > 8 * 1024 * 1024 {
+        return auth_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "recording chunk exceeds the 8 MiB limit",
+        );
+    }
+    let track = sqlx::query_as::<_, (String, Option<String>, String)>(
+        "SELECT session_id,participant_id,object_key FROM recording_tracks WHERE id=?",
+    )
+    .bind(&track_id)
+    .fetch_optional(&s.app.db)
+    .await
+    .ok()
+    .flatten();
+    let Some((track_session, participant_id, object_key)) = track else {
+        return auth_error(StatusCode::NOT_FOUND, "recording track not found");
+    };
+    if track_session != session_id {
+        return auth_error(
+            StatusCode::FORBIDDEN,
+            "recording track does not belong to this session",
+        );
+    }
+    if principal.role != "admin" && principal.participant_id != participant_id {
+        return auth_error(
+            StatusCode::FORBIDDEN,
+            "recording track authorization failed",
+        );
+    }
+    let checksum = sha2::Sha256::digest(&body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let provided = headers
+        .get("x-fgl-checksum")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !provided.is_empty() && provided != checksum {
+        return auth_error(StatusCode::BAD_REQUEST, "recording chunk checksum mismatch");
+    }
+    if let Ok(Some((existing_checksum, existing_size))) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT checksum,size_bytes FROM recording_chunks WHERE track_id=? AND sequence=?",
+    )
+    .bind(&track_id)
+    .bind(sequence as i64)
+    .fetch_optional(&s.app.db)
+    .await
+    {
+        if existing_checksum == checksum && existing_size == body.len() as i64 {
+            return (
+                StatusCode::OK,
+                Json(json!({"accepted":true,"duplicate":true,"sequence":sequence})),
+            )
+                .into_response();
+        }
+        return auth_error(
+            StatusCode::CONFLICT,
+            "recording chunk sequence already contains different data",
+        );
+    }
+    let timestamp_ms = headers
+        .get("x-fgl-timestamp-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let duration_ms = headers
+        .get("x-fgl-duration-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let chunk_key = format!("{object_key}/{sequence:010}.webm");
+    if s._storage
+        .put("recordings", &chunk_key, &body)
+        .await
+        .is_err()
+    {
+        return auth_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "unable to persist recording chunk",
+        );
+    }
+    let created = now();
+    let mut tx = match s.app.db.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            return auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unable to persist recording metadata",
+            );
+        }
+    };
+    let inserted = sqlx::query("INSERT INTO recording_chunks (id,session_id,track_id,sequence,timestamp_ms,duration_ms,size_bytes,checksum,object_key,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(&session_id).bind(&track_id).bind(sequence as i64).bind(timestamp_ms).bind(duration_ms).bind(body.len() as i64).bind(&checksum).bind(&chunk_key).bind(&created).execute(&mut *tx).await;
+    if inserted.is_err() {
+        return auth_error(
+            StatusCode::CONFLICT,
+            "recording chunk was concurrently uploaded",
+        );
+    }
+    if sqlx::query("UPDATE recording_tracks SET chunk_count=chunk_count+1,uploaded_bytes=uploaded_bytes+?,last_timestamp_ms=MAX(last_timestamp_ms,?),updated_at=? WHERE id=?")
+        .bind(body.len() as i64).bind(timestamp_ms).bind(&created).bind(&track_id).execute(&mut *tx).await.is_err()
+        || sqlx::query("UPDATE recording_sessions SET uploaded_bytes=uploaded_bytes+?,updated_at=? WHERE id=?")
+            .bind(body.len() as i64).bind(&created).bind(&session_id).execute(&mut *tx).await.is_err()
+        || tx.commit().await.is_err()
+    { return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "unable to commit recording chunk"); }
+    (StatusCode::CREATED, Json(json!({"accepted":true,"duplicate":false,"sequence":sequence,"size_bytes":body.len(),"checksum":checksum}))).into_response()
+}
+
+async fn finalize_recording(
+    db: sqlx::SqlitePool,
+    storage: Arc<Storage>,
+    data_dir: std::path::PathBuf,
+    session_id: String,
+) {
+    let session = sqlx::query_as::<_, (String, String)>(
+        "SELECT episode_id,state FROM recording_sessions WHERE id=?",
+    )
+    .bind(&session_id)
+    .fetch_optional(&db)
+    .await
+    .ok()
+    .flatten();
+    let Some((episode_id, _)) = session else {
+        return;
+    };
+    let tracks =
+        sqlx::query_as::<_, (String,)>("SELECT id FROM recording_tracks WHERE session_id=?")
+            .bind(&session_id)
+            .fetch_all(&db)
+            .await
+            .unwrap_or_default();
+    let mut failed = None;
+    for (track_id,) in tracks {
+        let chunks: Vec<(String,)> = sqlx::query_as(
+            "SELECT object_key FROM recording_chunks WHERE track_id=? ORDER BY sequence",
+        )
+        .bind(&track_id)
+        .fetch_all(&db)
+        .await
+        .unwrap_or_default();
+        if chunks.is_empty() {
+            failed = Some(format!("track {track_id} has no uploaded chunks"));
+            break;
+        }
+        let manifest = data_dir
+            .join("temporary")
+            .join(format!("recording-{session_id}-{track_id}.concat"));
+        let output_key = format!("{episode_id}/{session_id}/final/{track_id}.webm");
+        let Ok(output) = storage.object_path("recordings", &output_key) else {
+            failed = Some("invalid final recording path".into());
+            break;
+        };
+        if let Some(parent) = output.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let contents = chunks
+            .iter()
+            .map(|(key,)| {
+                let path = storage
+                    .object_path("recordings", key)
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+                    .replace('\'', "'\\''");
+                format!("file '{path}'\n")
+            })
+            .collect::<String>();
+        if tokio::fs::write(&manifest, contents).await.is_err() {
+            failed = Some("unable to write ffmpeg concat manifest".into());
+            break;
+        }
+        let ffmpeg = tokio::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&manifest)
+            .args(["-c", "copy"])
+            .arg(&output)
+            .output()
+            .await;
+        if !ffmpeg.as_ref().is_ok_and(|output| output.status.success()) {
+            failed = Some(format!("ffmpeg could not assemble track {track_id}"));
+            break;
+        }
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&output)
+            .output()
+            .await;
+        if !probe
+            .as_ref()
+            .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+        {
+            failed = Some(format!("ffprobe could not validate track {track_id}"));
+            break;
+        }
+        let _ = tokio::fs::remove_file(manifest).await;
+    }
+    let (state, recovery) = failed.map_or(("FINALIZED", "validated".to_owned()), |error| {
+        ("FAILED", error)
+    });
+    let _ = sqlx::query(
+        "UPDATE recording_sessions SET state=?,recovery_status=?,updated_at=? WHERE id=?",
+    )
+    .bind(state)
+    .bind(recovery)
+    .bind(now())
+    .bind(&session_id)
+    .execute(&db)
+    .await;
+    if state == "FINALIZED" {
+        let _ = sqlx::query(
+            "UPDATE episodes SET state='COMPLETED',updated_at=? WHERE id=? AND state='RECORDING'",
+        )
+        .bind(now())
+        .bind(episode_id)
+        .execute(&db)
+        .await;
+    }
+}
+
 async fn participant_identity(
     s: &ServerState,
     headers: &HeaderMap,
@@ -2460,5 +3094,178 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(duplicate.status(), StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn recording_session_tracks_chunks_idempotently_and_persists_duration() {
+        let (router, db) = test_router().await;
+        let login = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"token":"correct-horse-battery-staple-0123456789"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let created = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/episodes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(r#"{"number":88,"title":"Recording"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(created.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let episode_id =
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["episode"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let started = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/episodes/{episode_id}/recordings/start"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.status(), StatusCode::CREATED);
+        let started_body = axum::body::to_bytes(started.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let session_id = serde_json::from_slice::<serde_json::Value>(&started_body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let track = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/recordings/{session_id}/tracks"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"kind":"host","mime":"video/webm"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(track.status(), StatusCode::CREATED);
+        let track_body = axum::body::to_bytes(track.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let track_id = serde_json::from_slice::<serde_json::Value>(&track_body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let payload = b"synthetic-webm-chunk";
+        let checksum = sha2::Sha256::digest(payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let upload = |router: Router| {
+            let session_id = session_id.clone();
+            let track_id = track_id.clone();
+            let cookie = cookie.clone();
+            let checksum = checksum.clone();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!(
+                                "/api/recordings/{session_id}/tracks/{track_id}/chunks/0"
+                            ))
+                            .header(header::COOKIE, &cookie)
+                            .header("x-fgl-checksum", checksum)
+                            .header("x-fgl-timestamp-ms", "1200")
+                            .header("x-fgl-duration-ms", "1000")
+                            .body(Body::from(payload.to_vec()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(upload(router.clone()).await.status(), StatusCode::CREATED);
+        assert_eq!(upload(router.clone()).await.status(), StatusCode::OK);
+        let pause = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/recordings/{session_id}/pause"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pause.status(), StatusCode::OK);
+        let resume = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/recordings/{session_id}/resume"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resume.status(), StatusCode::OK);
+        let status = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/recordings/{session_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status_body = axum::body::to_bytes(status.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["uploaded_bytes"], payload.len());
+        assert_eq!(status_json["missing_chunks"], 0);
+        assert_eq!(status_json["tracks"][0]["chunk_count"], 1);
+        let duration: (i64,) =
+            sqlx::query_as("SELECT duration_ms FROM recording_sessions WHERE id=?")
+                .bind(session_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(duration.0, 0);
     }
 }

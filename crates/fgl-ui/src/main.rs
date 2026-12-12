@@ -6,6 +6,7 @@ use fgl_ui::{Episode, Invitation, QueueEntry};
 use gloo_net::http::Request;
 use media::{DeviceOption, MediaController};
 use realtime::{RealtimeClient, configure_ice};
+use recording::LocalRecorder;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -13,6 +14,7 @@ use std::{
 
 mod media;
 mod realtime;
+mod recording;
 
 const STYLE: Asset = asset!("/assets/app.css");
 const FAVICON: Asset = asset!("/assets/favicon.svg");
@@ -662,12 +664,76 @@ fn Studio(id: String) -> Element {
                 div { class: "actions", label { class: "compact-field", "Layout" select { value: "{layout}", onchange: move |event| layout.set(event.value()), option { value: "discussion", "Discussion" } option { value: "screen-share", "Screen share" } option { value: "focused-speaker", "Focused speaker" } } } Link { to: Route::EpisodeDetails { id: id_for_exit }, class: "button secondary", "Exit studio" } }
             }
             RealtimePanel { episode_id: id.clone(), layout: layout(), host_name: host_name.clone(), participant_names: participant_names.clone() }
+            RecordingControls { episode_id: id.clone() }
             div { class: "studio-bottom-grid",
                 QueuePanel { episode_id: id.clone() }
                 section { class: "panel studio-roster", h2 { "Participant roster" }, p { class: "muted", "Only admitted participants receive private studio media." }, div { class: "roster-list", div { class: "roster-item host-accent", strong { "{host_name}" }, span { "Host · authenticated" } } if participant_names.is_empty() { p { class: "muted", "No guest or founder has redeemed an invitation yet." } } for name in participant_names { div { class: "roster-item", strong { "{name}" }, span { "Invitation redeemed · connection is reported in the live panel" } } } } }
             }
         }
     }
+}
+
+#[component]
+fn RecordingControls(episode_id: String) -> Element {
+    let mut refresh = use_signal(|| 0_u64);
+    let mut message = use_signal(|| None::<String>);
+    let status = use_resource({
+        let episode_id = episode_id.clone();
+        move || {
+            let episode_id = episode_id.clone();
+            let _ = refresh();
+            async move { fetch_active_recording(&episode_id).await }
+        }
+    });
+    let action = |path: &'static str| {
+        let episode_id = episode_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                let result =
+                    Request::post(&format!("/api/episodes/{episode_id}/recordings/{path}"))
+                        .credentials(web_sys::RequestCredentials::Include)
+                        .send()
+                        .await;
+                if result.is_ok_and(|response| response.ok()) {
+                    message.set(Some(format!("Recording {path} requested")));
+                    refresh.set(refresh() + 1);
+                } else {
+                    message.set(Some(format!("Unable to {path} recording")));
+                }
+            });
+        }
+    };
+    let session_action = |path: &'static str| {
+        let episode_id = episode_id.clone();
+        move |_| {
+            let episode_id = episode_id.clone();
+            let status_value = status
+                .read()
+                .as_ref()
+                .and_then(|value| value.as_ref().ok())
+                .and_then(|value| value.as_ref())
+                .and_then(|value| value["id"].as_str())
+                .map(str::to_owned);
+            spawn(async move {
+                let Some(session_id) = status_value else {
+                    return;
+                };
+                let result = Request::post(&format!("/api/recordings/{session_id}/{path}"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+                message.set(Some(if result.is_ok_and(|response| response.ok()) {
+                    format!("Recording {path} requested")
+                } else {
+                    format!("Unable to {path} recording")
+                }));
+                refresh.set(refresh() + 1);
+                let _ = episode_id;
+            });
+        }
+    };
+    rsx! { section { class: "panel recording-controls", h2 { "Recording" }, if status.read().is_none() { p { class: "muted", "Checking recording session…" } } if let Some(Err(error)) = status.read().as_ref() { p { class: "error", "{error}" } } if let Some(Ok(None)) = status.read().as_ref() { p { class: "muted", "No recording is active. Starting creates a durable session before browser chunks are accepted." } button { onclick: action("start"), "Start recording" } } if let Some(Ok(Some(value))) = status.read().as_ref() { p { class: "status", "State: {value[\"state\"]} · Duration: {value[\"duration_ms\"]} ms · Uploaded: {value[\"uploaded_bytes\"]} bytes · Missing chunks: {value[\"missing_chunks\"]}" } div { class: "actions", button { disabled: value["state"] != "RECORDING", onclick: session_action("pause"), "Pause" } button { disabled: value["state"] != "PAUSED", onclick: session_action("resume"), "Resume" } button { disabled: value["state"] != "RECORDING" && value["state"] != "PAUSED", onclick: session_action("stop"), "Stop and validate" } } p { class: "muted", "Chunks are uploaded independently and retained on the server with sequence and checksum metadata. Finalization requires FFmpeg and ffprobe." } } if let Some(value)=message(){p{class:"status","{value}"}} } }
 }
 
 #[component]
@@ -1227,14 +1293,163 @@ fn RealtimePanel(
     let mut selected_microphone =
         use_signal(|| media_pref("fgl_microphone_device").unwrap_or_default());
     let mut busy = use_signal(|| true);
+    let recorders = use_hook(|| Rc::new(RefCell::new(Vec::<LocalRecorder>::new())));
+    let recorder_alive = use_hook(|| Rc::new(Cell::new(true)));
+    let recorder_stopping = use_hook(|| Rc::new(Cell::new(false)));
     use_drop({
         let controller = controller.clone();
         let client = client.clone();
+        let recorders = recorders.clone();
+        let recorder_alive = recorder_alive.clone();
+        let recorder_stopping = recorder_stopping.clone();
         move || {
+            recorder_alive.set(false);
+            for recorder in recorders.borrow().iter() {
+                recorder.stop();
+            }
+            recorders.borrow_mut().clear();
+            recorder_stopping.set(false);
             if let Some(client) = client.borrow().as_ref() {
                 client.close();
             }
             controller.stop();
+        }
+    });
+    use_effect({
+        let controller = controller.clone();
+        let client = client.clone();
+        let recorders = recorders.clone();
+        let recorder_alive = recorder_alive.clone();
+        let episode_id = episode_id.clone();
+        let mut status = status;
+        move || {
+            let controller = controller.clone();
+            let client = client.clone();
+            let recorders = recorders.clone();
+            let recorder_alive = recorder_alive.clone();
+            let recorder_stopping = recorder_stopping.clone();
+            let episode_id = episode_id.clone();
+            spawn(async move {
+                while recorder_alive.get() {
+                    match fetch_active_recording(&episode_id).await {
+                        Ok(Some(value)) => {
+                            let state = value["state"].as_str().unwrap_or_default();
+                            if recorders.borrow().is_empty() && state == "RECORDING" {
+                                if let Some(stream) = controller.stream_value() {
+                                    let is_admin = Request::get("/api/session")
+                                        .credentials(web_sys::RequestCredentials::Include)
+                                        .send()
+                                        .await
+                                        .is_ok_and(|response| response.ok());
+                                    if let Some(session_id) = value["id"].as_str() {
+                                        if let Ok(track_id) = create_recording_track_request(
+                                            session_id,
+                                            if is_admin { "host" } else { "participant" },
+                                        )
+                                        .await
+                                        {
+                                            let callback_status = Rc::new({
+                                                let status = Rc::new(RefCell::new(status));
+                                                move |message: String| {
+                                                    status
+                                                        .borrow_mut()
+                                                        .set(format!("Recording: {message}"));
+                                                }
+                                            });
+                                            match LocalRecorder::start(
+                                                stream.clone(),
+                                                session_id.to_owned(),
+                                                track_id,
+                                                callback_status,
+                                            ) {
+                                                Ok(recorder) => {
+                                                    recorders.borrow_mut().push(recorder)
+                                                }
+                                                Err(error) => status
+                                                    .set(format!("Recording unavailable: {error}")),
+                                            }
+                                        }
+                                        let program_stream = if is_admin {
+                                            client
+                                                .borrow()
+                                                .as_ref()
+                                                .map(RealtimeClient::program_stream)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(program_stream) = program_stream
+                                            && !program_stream.is_null()
+                                            && !program_stream.is_undefined()
+                                            && let Ok(track_id) = create_recording_track_request(
+                                                session_id, "program",
+                                            )
+                                            .await
+                                        {
+                                            let callback_status = Rc::new({
+                                                let status = Rc::new(RefCell::new(status));
+                                                move |message: String| {
+                                                    status.borrow_mut().set(format!(
+                                                        "Program recording: {message}"
+                                                    ));
+                                                }
+                                            });
+                                            if let Ok(recorder) = LocalRecorder::start(
+                                                program_stream,
+                                                session_id.to_owned(),
+                                                track_id,
+                                                callback_status,
+                                            ) {
+                                                recorders.borrow_mut().push(recorder);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if state == "PAUSED" {
+                                for recorder in recorders.borrow().iter() {
+                                    recorder.pause();
+                                }
+                            } else if state == "RECORDING" {
+                                for recorder in recorders.borrow().iter() {
+                                    recorder.resume();
+                                }
+                            } else if matches!(
+                                state,
+                                "FINALIZING" | "FINALIZED" | "FAILED" | "INTERRUPTED"
+                            ) {
+                                if !recorder_stopping.replace(true) {
+                                    for recorder in recorders.borrow().iter() {
+                                        recorder.stop();
+                                    }
+                                    let recorders = recorders.clone();
+                                    let recorder_stopping = recorder_stopping.clone();
+                                    spawn(async move {
+                                        gloo_timers::future::TimeoutFuture::new(2000).await;
+                                        recorders.borrow_mut().clear();
+                                        recorder_stopping.set(false);
+                                    });
+                                }
+                                status.set(format!("Recording session {state}"));
+                            }
+                        }
+                        Ok(None) => {
+                            if !recorders.borrow().is_empty() && !recorder_stopping.replace(true) {
+                                for recorder in recorders.borrow().iter() {
+                                    recorder.stop();
+                                }
+                                let recorders = recorders.clone();
+                                let recorder_stopping = recorder_stopping.clone();
+                                spawn(async move {
+                                    gloo_timers::future::TimeoutFuture::new(2000).await;
+                                    recorders.borrow_mut().clear();
+                                    recorder_stopping.set(false);
+                                });
+                            }
+                        }
+                        Err(error) => status.set(format!("Recording status unavailable: {error}")),
+                    }
+                    gloo_timers::future::TimeoutFuture::new(1000).await;
+                }
+            });
         }
     });
     use_effect({
@@ -1455,7 +1670,7 @@ fn RealtimePanel(
                 div { class: "screen-share-panel", video { id: "fgl-screen-share", autoplay: true, muted: true, playsinline: true }, if !sharing() { div { class: "screen-share-empty", span { "PRESENTATION" }, strong { "No screen share active" }, small { "Start screen sharing to place a presentation here." } } } }
                 div { class: "camera-grid", div { class: "camera-tile host-tile", video { id: "fgl-local-media", autoplay: true, muted: true, playsinline: true }, div { class: "tile-label", strong { "{host_name}" }, span { "Host · {microphone_label}" } } } div { id: "fgl-remote-grid", class: "camera-tile-grid", for name in participant_names.iter().take(3) { div { class: "camera-tile remote-placeholder", span { "{name}" }, small { "Waiting for media track" } } } } }
             }
-            div { class: "studio-controls", div { class: "actions", button { onclick: toggle_microphone, if microphone_enabled() { "Mute microphone" } else { "Unmute microphone" } } button { onclick: toggle_camera, if camera_enabled() { "Turn camera off" } else { "Turn camera on" } } button { disabled: busy(), onclick: start_screen_share, if sharing() { "Screen share active" } else { "Start screen share" } } button { disabled: !sharing(), class: "secondary", onclick: stop_screen_share, "Stop screen share" } } div { class: "device-grid studio-device-grid", label { "Camera" select { value: "{selected_camera}", onchange: select_camera, option { value: "", "Default camera" } for device in cameras { option { value: "{device.id}", "{device.label}" } } } } label { "Microphone" select { value: "{selected_microphone}", onchange: select_microphone, option { value: "", "Default microphone" } for device in microphones { option { value: "{device.id}", "{device.label}" } } } } label { "Remote participant volume" input { r#type: "range", min: "0", max: "1", step: "0.05", value: "{volume}", oninput: set_volume } } label { "Background effects" select { disabled: true, option { "Unavailable until a segmentation model is configured" } } } } p { class: "muted", "Recording controls are disabled because browser recording ingestion is not implemented yet. This studio does not claim to record media." } }
+            div { class: "studio-controls", div { class: "actions", button { onclick: toggle_microphone, if microphone_enabled() { "Mute microphone" } else { "Unmute microphone" } } button { onclick: toggle_camera, if camera_enabled() { "Turn camera off" } else { "Turn camera on" } } button { disabled: busy(), onclick: start_screen_share, if sharing() { "Screen share active" } else { "Start screen share" } } button { disabled: !sharing(), class: "secondary", onclick: stop_screen_share, "Stop screen share" } } div { class: "device-grid studio-device-grid", label { "Camera" select { value: "{selected_camera}", onchange: select_camera, option { value: "", "Default camera" } for device in cameras { option { value: "{device.id}", "{device.label}" } } } } label { "Microphone" select { value: "{selected_microphone}", onchange: select_microphone, option { value: "", "Default microphone" } for device in microphones { option { value: "{device.id}", "{device.label}" } } } } label { "Remote participant volume" input { r#type: "range", min: "0", max: "1", step: "0.05", value: "{volume}", oninput: set_volume } } label { "Background effects" select { disabled: true, option { "Unavailable until a segmentation model is configured" } } } } p { class: "muted", "Browser MediaRecorder uploads bounded WebM chunks to the server when recording is started. Finalization remains pending until FFmpeg and ffprobe validate every track." } }
         }
     }
 }
@@ -1521,6 +1736,50 @@ async fn fetch_queue(id: &str) -> Result<Vec<QueueEntry>, String> {
         .await
         .map_err(|_| "Invalid queue response".to_owned())?;
     serde_json::from_value(value["items"].clone()).map_err(|_| "Invalid queue items".to_owned())
+}
+
+async fn fetch_active_recording(id: &str) -> Result<Option<serde_json::Value>, String> {
+    let response = Request::get(&format!("/api/episodes/{id}/recordings/active"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .map_err(|_| "Unable to reach the recording service".to_owned())?;
+    if response.status() == 204 {
+        return Ok(None);
+    }
+    if !response.ok() {
+        return Err(format!("Recording request failed ({})", response.status()));
+    }
+    response
+        .json::<serde_json::Value>()
+        .await
+        .map(Some)
+        .map_err(|_| "Invalid recording status".to_owned())
+}
+
+async fn create_recording_track_request(session_id: &str, kind: &str) -> Result<String, String> {
+    let response = Request::post(&format!("/api/recordings/{session_id}/tracks"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"kind":kind,"mime":"video/webm"}).to_string())
+        .map_err(|_| "Unable to construct recording track request".to_owned())?
+        .send()
+        .await
+        .map_err(|_| "Unable to reach recording service".to_owned())?;
+    if !response.ok() {
+        return Err(format!(
+            "Recording track request failed ({})",
+            response.status()
+        ));
+    }
+    let value = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| "Invalid recording track response".to_owned())?;
+    value["id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "Recording track ID was missing".to_owned())
 }
 
 async fn transition_queue_request(
