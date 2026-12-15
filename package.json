@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@livekit/components-react": "^2.9.26",
     "livekit-client": "^2.26.3",
     "livekit-server-sdk": "^2.20.2",
     "lucide-react": "^1.92.0",
