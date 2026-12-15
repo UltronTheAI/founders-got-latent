@@ -1,36 +1,26 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Founders Got Latent
 
-## Getting Started
+Minimal private browser recording studio for interviews and founder conversations.
 
-First, run the development server:
+## Run locally
 
 ```bash
+copy .env.example .env.local
+npm install
+docker compose up -d
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open `http://localhost:3000`. The default development password is `change-this-password`; change it in `.env.local`.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+The host signs in, opens the studio, copies the invite link, approves guests, and records the stage. Invite URLs are single-studio, temporary in-memory state. Re-generating the invite invalidates the previous link.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Deployment
 
-## Learn More
+Run the Next.js app as one persistent Node process (`npm run build && npm start`) because studio state is intentionally in memory. Put it behind HTTPS and expose LiveKit with a publicly reachable secure WebSocket URL, UDP/TCP WebRTC ports, and TURN for restrictive networks. The sample Compose file is suitable for development; production LiveKit networking and TLS must be configured for the deployment environment.
 
-To learn more about Next.js, take a look at the following resources:
+## Known limitations
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- Recording uses the browser Canvas + MediaRecorder path. It downloads WebM when supported; MP4 is not fabricated. Long recordings should use a browser with the File System Access API for a production-grade chunk sink; this minimal build keeps the browser fallback in memory.
+- The LiveKit stage transport and approval/token flow are real, but the visible composition currently uses identity tiles. A production deployment should attach LiveKit video tracks into the canvas compositor for pixel-accurate camera/screen capture and mix remote audio through Web Audio.
+- Self-hosted LiveKit dev mode uses `ws://localhost:7880`; use `wss://` and a TURN-capable configuration outside localhost.

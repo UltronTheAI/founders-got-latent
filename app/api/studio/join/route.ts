@@ -1,0 +1,4 @@
+import { NextResponse } from "next/server";
+import { makeSession, randomToken } from "../../../lib/auth";
+import { notify, studio } from "../../../lib/state";
+export async function POST(request: Request) { const body = await request.json().catch(() => ({})); const name = String(body.name || "").trim().slice(0, 60); if (!name || String(body.invite) !== studio.invite || studio.ended) return NextResponse.json({ error: "This invitation is no longer valid." }, { status: 400 }); const id = randomToken(); studio.requests.push({ id, name, status: "pending", createdAt: Date.now() }); notify(); const r = NextResponse.json({ requestId: id }); r.cookies.set("fg_guest", makeSession("guest", id, 60 * 60 * 6), { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 6 }); return r; }
