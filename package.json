@@ -3,13 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
+    "dev": "node init && next dev",
+    "build": "node init && next build",
+    "start": "node init && next start",
     "lint": "eslint"
   },
   "dependencies": {
     "@livekit/components-react": "^2.9.26",
+    "@livekit/components-styles": "^1.2.0",
     "livekit-client": "^2.26.3",
     "livekit-server-sdk": "^2.20.2",
     "lucide-react": "^1.92.0",
