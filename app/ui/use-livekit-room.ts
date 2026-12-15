@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ConnectionState, Room, RoomEvent } from "livekit-client";
+import { ConnectionState, Room, RoomEvent, Track } from "livekit-client";
+import type { RemoteTrack } from "livekit-client";
 
 type AccessResponse = { token: string; url: string; identity: string };
 export type RoomLifecycleState = "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
+export type RemoteTrackInfo = { key: string; track: RemoteTrack; identity: string; name: string; source: Track.Source };
 
 const accessRequests = new Map<string, Promise<AccessResponse>>();
 
@@ -31,6 +33,7 @@ export function useLiveKitRoom(isHost: boolean) {
   const lifecycle = useRef<{ promise: Promise<Room | null> | null; generation: number; cleanupTimer: ReturnType<typeof setTimeout> | null; mounted: boolean }>({ promise: null, generation: 0, cleanupTimer: null, mounted: false });
   const [state, setState] = useState<RoomLifecycleState>("connecting");
   const [room, setRoom] = useState<Room | null>(null);
+  const [remoteTracks, setRemoteTracks] = useState<RemoteTrackInfo[]>([]);
   const disconnect = async () => {
     const current = lifecycle.current;
     current.generation += 1;
@@ -42,6 +45,7 @@ export function useLiveKitRoom(isHost: boolean) {
       await active.disconnect();
     }
     setRoom(null);
+    setRemoteTracks([]);
     setState("disconnected");
   };
 
@@ -62,6 +66,7 @@ export function useLiveKitRoom(isHost: boolean) {
           void room.disconnect().then(() => diagnostic("room-disconnected-cleanup"));
         }
         setRoom(null);
+        setRemoteTracks([]);
         setState("disconnected");
       }, 0);
     };
@@ -87,8 +92,10 @@ export function useLiveKitRoom(isHost: boolean) {
       room.on(RoomEvent.ParticipantDisconnected, (participant, reason) => diagnostic("participant-disconnected", { identity: participant.identity, reason: String(reason ?? "unknown") }));
       room.on(RoomEvent.MediaDevicesError, (error, kind) => diagnostic("media-device-error", { kind, error: error.message }));
       room.on(RoomEvent.TrackSubscriptionFailed, (trackSid, participant, reason) => diagnostic("track-subscription-failed", { trackSid, identity: participant.identity, reason: String(reason ?? "unknown") }));
-      room.on(RoomEvent.TrackSubscribed, (track, _publication, participant) => { diagnostic("track-subscribed", { kind: track.kind, identity: participant.identity }); const element = track.attach(); element.dataset.fglIdentity = participant.identity; element.dataset.fglTrackKind = track.kind; element.className = "hidden-track"; document.body.append(element); });
-      room.on(RoomEvent.TrackUnsubscribed, (track) => { diagnostic("track-unsubscribed", { kind: track.kind }); track.detach().forEach((element) => element.remove()); });
+      room.on(RoomEvent.TrackSubscribed, (track, _publication, participant) => { diagnostic("track-subscribed", { kind: track.kind, identity: participant.identity, source: track.source, readyState: track.mediaStreamTrack.readyState }); if (track.sid) setRemoteTracks((current) => [...current.filter((item) => item.key !== `${participant.identity}:${track.sid}`), { key: `${participant.identity}:${track.sid}`, track, identity: participant.identity, name: participant.name || participant.identity, source: track.source }]); });
+      room.on(RoomEvent.TrackUnsubscribed, (track, _publication, participant) => { diagnostic("track-unsubscribed", { kind: track.kind, identity: participant.identity }); if (track.sid) setRemoteTracks((current) => current.filter((item) => item.key !== `${participant.identity}:${track.sid}`)); });
+      room.on(RoomEvent.TrackMuted, (publication, participant) => diagnostic("track-muted", { kind: publication.kind, identity: participant.identity }));
+      room.on(RoomEvent.TrackUnmuted, (publication, participant) => diagnostic("track-unmuted", { kind: publication.kind, identity: participant.identity }));
       const manager = room.engine.pcManager;
       if (manager) manager.onStateChange = (transport, publisher, subscriber) => diagnostic("peer-connection-state", { transport, publisher, subscriber });
       try {
@@ -96,10 +103,11 @@ export function useLiveKitRoom(isHost: boolean) {
         await room.connect(access.url, access.token);
         if (!current.mounted || current.generation !== generation || roomRef.current !== room) { diagnostic("stale-connect-disconnect", { generation }); await room.disconnect(); return null; }
         setRoom(room);
+        room.remoteParticipants.forEach((participant) => participant.trackPublications.forEach((publication) => { const track = publication.track; if (track?.sid) setRemoteTracks((current) => [...current.filter((item) => item.key !== `${participant.identity}:${track.sid}`), { key: `${participant.identity}:${track.sid}`, track, identity: participant.identity, name: participant.name || participant.identity, source: track.source }]); }));
         return room;
       } catch (error) {
         diagnostic("connect-failed", { error: error instanceof Error ? error.message : String(error), roomState: room.state });
-        if (roomRef.current === room) { roomRef.current = null; setRoom(null); }
+        if (roomRef.current === room) { roomRef.current = null; setRoom(null); setRemoteTracks([]); }
         await room.disconnect().catch(() => undefined);
         throw error;
       }
@@ -109,5 +117,5 @@ export function useLiveKitRoom(isHost: boolean) {
     return cleanup;
   }, [isHost]);
 
-  return { room, state, disconnect };
+  return { room, state, remoteTracks, disconnect };
 }

@@ -22,5 +22,5 @@ Run the Next.js app as one persistent Node process (`npm run build && npm start`
 ## Known limitations
 
 - Recording uses the browser Canvas + MediaRecorder path. It downloads WebM when supported; MP4 is not fabricated. Long recordings should use a browser with the File System Access API for a production-grade chunk sink; this minimal build keeps the browser fallback in memory.
-- The LiveKit stage transport and approval/token flow are real, but the visible composition currently uses identity tiles. A production deployment should attach LiveKit video tracks into the canvas compositor for pixel-accurate camera/screen capture and mix remote audio through Web Audio.
+- The recording compositor uses live attached LiveKit video elements and a Web Audio mixed track. Browser support still determines available codecs, screen-share audio, autoplay behavior, and long-recording disk persistence.
 - Self-hosted LiveKit on this Windows LAN advertises `192.168.1.4` and uses TCP 7881 plus UDP 7882. Windows Firewall must allow those ports. Use `wss://` and a TURN-capable configuration outside localhost/LAN.
